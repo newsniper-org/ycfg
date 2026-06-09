@@ -1,0 +1,650 @@
+"""cfg-aware 린터 — cfg로 잘려나갈 수 있는 심볼 참조를 정적 검출.
+
+Rust는 cfg로 제거된 항목을 가드 없이 참조하면 컴파일 에러를 낸다. ycfg의
+스트리핑(Tier C)엔 그 보장이 없으므로 이 린터가 대신한다.
+
+원리(추상 해석):
+  * 각 모듈-스코프 심볼의 **정의 조건** def_cond = (그 심볼을 정의하는 모든
+    지점의 cfg 조건의 OR)을 구한다.
+  * 각 참조의 **사용 조건** use_cond = (그 참조를 감싸는 모든 cfg 게이트의 AND)
+    을 구한다(`@cfg`, `if cfg`, `with cfg`, `case … if cfg`, 그리고 바깥 def/class의
+    `@cfg`까지 누적).
+  * 어떤 cfg 조합에서 `use_cond ∧ ¬def_cond` 가 참이면(=참조는 살아있는데 정의는
+    사라지는 설정이 존재) 경고한다. SAT는 관련 atom에 대한 전수 탐색으로 풀되,
+    알려진 제약(target_* 등 단일값 키, 상호 배타 feature 그룹, unix/windows)을
+    반영해 거짓양성을 줄인다.
+
+범위: 모듈 단위(intra-module). 3.14의 지연 애너테이션(PEP 649)을 고려해
+애너테이션 표현식은 검사하지 않는다. unconditional `import *`가 있으면 정밀도가
+떨어질 수 있다(미정의 이름이 star에서 올 수 있으므로).
+"""
+
+import ast
+import builtins
+import itertools
+import os
+import sys
+from collections import defaultdict
+from dataclasses import dataclass
+
+from . import _features
+from ._hook import _cfg_pred
+from ._predicate import All, Any, Flag, KeyValue, Not
+
+_TRUE = All(())
+_FALSE = Any(())
+_BUILTINS = frozenset(dir(builtins)) | {
+    "__name__", "__file__", "__doc__", "__package__", "__spec__",
+    "__loader__", "__builtins__", "__annotations__", "__dict__", "__path__",
+}
+
+
+def _and(a, b):
+    if a is _TRUE:
+        return b
+    if b is _TRUE:
+        return a
+    return All((a, b))
+
+
+# ── SAT: atom 수집 / 평가 / 제약 ────────────────────────────────────────────
+def _collect_atoms(pred, out):
+    if isinstance(pred, Flag):
+        out.add(("flag", pred.name))
+    elif isinstance(pred, KeyValue):
+        out.add(("kv", pred.key, pred.value))
+    elif isinstance(pred, Not):
+        _collect_atoms(pred.pred, out)
+    elif isinstance(pred, (All, Any)):
+        for p in pred.preds:
+            _collect_atoms(p, out)
+
+
+def _eval(pred, a):
+    if isinstance(pred, Flag):
+        return a.get(("flag", pred.name), False)
+    if isinstance(pred, KeyValue):
+        return a.get(("kv", pred.key, pred.value), False)
+    if isinstance(pred, Not):
+        return not _eval(pred.pred, a)
+    if isinstance(pred, All):
+        return all(_eval(p, a) for p in pred.preds)
+    if isinstance(pred, Any):
+        return any(_eval(p, a) for p in pred.preds)
+    raise TypeError(pred)
+
+
+_SINGLE_VALUE_KEYS = {
+    "target_os", "target_arch", "target_pointer_width",
+    "target_endian", "target_family",
+}
+_EXCLUSIVE_FLAGS = ({"unix", "windows"},)
+
+
+def _constraints_ok(a) -> bool:
+    """현실에서 불가능한 cfg 조합(반례 후보)을 걸러낸다."""
+    # 단일값 플랫폼 키(target_os 등): 알 수 없는 값이 많으므로 '최대 하나'만.
+    by_key = defaultdict(list)
+    for atom, v in a.items():
+        if atom[0] == "kv":
+            by_key[atom[1]].append(v)
+    for key, vals in by_key.items():
+        if key in _SINGLE_VALUE_KEYS and sum(vals) > 1:
+            return False
+
+    # feature 그룹: 멤버 전체를 알고 있으므로 정밀하게.
+    groups = _features._groups
+    for key, g in groups.items():
+        members = list(g["members"])
+        has_default = g["default"] is not None
+        for repr_key in ("feature", key):  # feature=m / groupkey=m 두 표현
+            present = [("kv", repr_key, m) for m in members if ("kv", repr_key, m) in a]
+            on = sum(1 for at in present if a[at])
+            if on > 1:
+                return False  # 최대 하나(상호 배타)
+            if has_default and len(present) == len(members) and on == 0:
+                return False  # 모든 멤버가 등장 + default → 정확히 하나(최소 하나)
+        for m in members:  # feature=m ↔ groupkey=m 동치
+            fa, ga = ("kv", "feature", m), ("kv", key, m)
+            if fa in a and ga in a and a[fa] != a[ga]:
+                return False
+
+    for grp in _EXCLUSIVE_FLAGS:
+        if sum(1 for atom, v in a.items()
+               if v and atom[0] == "flag" and atom[1] in grp) > 1:
+            return False
+    return True
+
+
+_MAX_ATOMS = 22
+
+
+def _find_witness(use_cond, def_cond):
+    """`use ∧ ¬def`를 만족하는 허용된 cfg 조합을 찾는다. (kind, assignment)."""
+    target = _and(use_cond, Not(def_cond))
+    atoms = set()
+    _collect_atoms(target, atoms)
+    atoms = sorted(atoms)
+    if len(atoms) > _MAX_ATOMS:
+        return ("toobig", None)
+    for bits in itertools.product((False, True), repeat=len(atoms)):
+        a = dict(zip(atoms, bits))
+        if _constraints_ok(a) and _eval(target, a):
+            return ("witness", a)
+    return ("safe", None)
+
+
+def _render_witness(a) -> str:
+    parts = []
+    for atom, v in sorted(a.items()):
+        p = Flag(atom[1]) if atom[0] == "flag" else KeyValue(atom[1], atom[2])
+        parts.append(p if v else Not(p))
+    return str(All(tuple(parts))) if parts else "임의의 cfg"
+
+
+# ── 바인딩 추출(스코프/정의) ────────────────────────────────────────────────
+def _target_names(t):
+    if isinstance(t, ast.Name):
+        yield t.id
+    elif isinstance(t, (ast.Tuple, ast.List)):
+        for e in t.elts:
+            yield from _target_names(e)
+    elif isinstance(t, ast.Starred):
+        yield from _target_names(t.value)
+
+
+def _arg_names(args) -> set:
+    out = set()
+    for a in (*args.posonlyargs, *args.args, *args.kwonlyargs):
+        out.add(a.arg)
+    if args.vararg:
+        out.add(args.vararg.arg)
+    if args.kwarg:
+        out.add(args.kwarg.arg)
+    return out
+
+
+def _scan_bindings(stmts, locs, glbs):
+    """중첩 함수/클래스 *본문*에는 들어가지 않고(이름만 바인딩) 로컬 바인딩 수집."""
+    for s in stmts:
+        t = type(s)
+        if t in (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef):
+            locs.add(s.name)
+        elif t is ast.Assign:
+            for tgt in s.targets:
+                locs.update(_target_names(tgt))
+        elif t is ast.AnnAssign and isinstance(s.target, ast.Name):
+            locs.add(s.target.id)  # 애너테이션만 있어도 로컬로 취급
+        elif t is ast.AugAssign:
+            locs.update(_target_names(s.target))
+        elif t in (ast.For, ast.AsyncFor):
+            locs.update(_target_names(s.target))
+            _scan_bindings(s.body, locs, glbs)
+            _scan_bindings(s.orelse, locs, glbs)
+        elif t is ast.While:
+            _scan_bindings(s.body, locs, glbs)
+            _scan_bindings(s.orelse, locs, glbs)
+        elif t in (ast.With, ast.AsyncWith):
+            for it in s.items:
+                if it.optional_vars is not None:
+                    locs.update(_target_names(it.optional_vars))
+            _scan_bindings(s.body, locs, glbs)
+        elif t is ast.If:
+            _scan_bindings(s.body, locs, glbs)
+            _scan_bindings(s.orelse, locs, glbs)
+        elif t in (ast.Try,) + ((ast.TryStar,) if hasattr(ast, "TryStar") else ()):
+            _scan_bindings(s.body, locs, glbs)
+            for h in s.handlers:
+                if h.name:
+                    locs.add(h.name)
+                _scan_bindings(h.body, locs, glbs)
+            _scan_bindings(s.orelse, locs, glbs)
+            _scan_bindings(s.finalbody, locs, glbs)
+        elif t is ast.Match:
+            for case in s.cases:
+                _scan_bindings(case.body, locs, glbs)
+        elif t in (ast.Import, ast.ImportFrom):
+            for a in s.names:
+                if a.name == "*":
+                    continue
+                locs.add(a.asname or a.name.split(".")[0])
+        elif t is ast.Global:
+            glbs.update(s.names)
+        elif t is ast.Nonlocal:
+            glbs.update(s.names)  # 모듈 심볼이 아니므로 로컬 취급에서 제외하기 위함
+
+
+def _scope_of(node):
+    locs, glbs = set(), set()
+    if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+        locs |= _arg_names(node.args)
+    _scan_bindings(node.body, locs, glbs)
+    return locs, glbs
+
+
+def _comp_targets(node) -> set:
+    out = set()
+    for gen in node.generators:
+        out.update(_target_names(gen.target))
+    return out
+
+
+# ── 정의 조건 수집 ──────────────────────────────────────────────────────────
+class _DefCollector:
+    def __init__(self):
+        self.defs = defaultdict(list)
+        self.has_star = False
+        self.from_imports = []  # (module, level, [(name, asname)], cond, lineno, col)
+
+    def run(self, module):
+        self._suite(module.body, _TRUE)
+        return self.defs
+
+    def _decorator_cfg(self, node):
+        c = _TRUE
+        for d in node.decorator_list:
+            p = _cfg_pred(d)
+            if p is not None:
+                c = _and(c, p)
+        return c
+
+    def _suite(self, stmts, cond):
+        for s in stmts:
+            self._stmt(s, cond)
+
+    def _stmt(self, s, cond):
+        t = type(s)
+        if t in (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef):
+            self.defs[s.name].append(_and(cond, self._decorator_cfg(s)))
+        elif t is ast.Assign:
+            for tgt in s.targets:
+                for n in _target_names(tgt):
+                    self.defs[n].append(cond)
+        elif t is ast.AnnAssign and s.value is not None and isinstance(s.target, ast.Name):
+            self.defs[s.target.id].append(cond)
+        elif t is ast.Import:
+            for a in s.names:
+                self.defs[a.asname or a.name.split(".")[0]].append(cond)
+        elif t is ast.ImportFrom:
+            named = []
+            for a in s.names:
+                if a.name == "*":
+                    self.has_star = True
+                else:
+                    self.defs[a.asname or a.name].append(cond)
+                    named.append((a.name, a.asname))
+            if named:
+                self.from_imports.append(
+                    (s.module, s.level or 0, named, cond, s.lineno, s.col_offset)
+                )
+        elif t is ast.If:
+            p = _cfg_pred(s.test)
+            if p is not None:
+                self._suite(s.body, _and(cond, p))
+                self._suite(s.orelse, _and(cond, Not(p)))
+            else:
+                self._suite(s.body, cond)
+                self._suite(s.orelse, cond)
+        elif t in (ast.With, ast.AsyncWith):
+            p = _cfg_pred(s.items[0].context_expr) if len(s.items) == 1 else None
+            self._suite(s.body, _and(cond, p) if p is not None else cond)
+        elif t is ast.Match:
+            for case in s.cases:
+                p = _cfg_pred(case.guard) if case.guard is not None else None
+                self._suite(case.body, _and(cond, p) if p is not None else cond)
+        elif t in (ast.For, ast.AsyncFor):
+            for n in _target_names(s.target):
+                self.defs[n].append(cond)
+            self._suite(s.body, cond)
+            self._suite(s.orelse, cond)
+        elif t is ast.While:
+            self._suite(s.body, cond)
+            self._suite(s.orelse, cond)
+        elif t in (ast.Try,) + ((ast.TryStar,) if hasattr(ast, "TryStar") else ()):
+            self._suite(s.body, cond)
+            for h in s.handlers:
+                self._suite(h.body, cond)
+            self._suite(s.orelse, cond)
+            self._suite(s.finalbody, cond)
+
+
+def _def_conditions(defs):
+    """무조건(unconditional) 정의가 하나라도 있으면 안전 → 제외. 나머지는 OR."""
+    out = {}
+    for name, conds in defs.items():
+        if any(c is _TRUE for c in conds):
+            continue
+        out[name] = Any(tuple(conds))
+    return out
+
+
+def _full_def_conditions(defs):
+    """모든 이름의 정의 조건(무조건이면 _TRUE). cross-module에서 import 대상 판정용."""
+    return {
+        name: (_TRUE if any(c is _TRUE for c in conds) else Any(tuple(conds)))
+        for name, conds in defs.items()
+    }
+
+
+# ── 모듈 → 파일 해석(import 실행 없이 디스크에서) ───────────────────────────
+def _package_root(path: str) -> str:
+    d = os.path.dirname(os.path.abspath(path))
+    while os.path.isfile(os.path.join(d, "__init__.py")):
+        parent = os.path.dirname(d)
+        if parent == d:
+            break
+        d = parent
+    return d
+
+
+def _default_roots(paths) -> list:
+    roots = {os.getcwd()}
+    for p in paths:
+        roots.add(_package_root(p))
+    return list(roots)
+
+
+def _resolve(current_file: str, module, level: int, roots) -> str | None:
+    """`from <module> import …`의 대상 .py 파일 경로(없으면 None)."""
+    if level and level > 0:  # 상대 import
+        base = os.path.dirname(os.path.abspath(current_file))
+        for _ in range(level - 1):
+            base = os.path.dirname(base)
+        candidates_roots = [base]
+    else:
+        if not module:
+            return None
+        candidates_roots = roots
+    if not module:  # from . import x → x는 서브모듈(심볼 아님) → 스킵
+        return None
+    rel = module.replace(".", os.sep)
+    for root in candidates_roots:
+        cand = os.path.join(root, rel + ".py")
+        if os.path.isfile(cand):
+            return cand
+        pkg = os.path.join(root, rel, "__init__.py")
+        if os.path.isfile(pkg):
+            return pkg
+    return None
+
+
+# ── 사용 조건 수집 + 검사 ───────────────────────────────────────────────────
+@dataclass
+class Finding:
+    name: str
+    lineno: int
+    col: int
+    use_cond: str
+    def_cond: str
+    witness: str
+    path: str
+    kind: str = "use"  # "use" | "import"
+    source_module: str | None = None
+
+    @property
+    def code(self) -> str:
+        return "YCFG001" if self.kind == "use" else "YCFG002"
+
+    def message(self) -> str:
+        if self.kind == "import":
+            return (
+                f"cfg-stripped 임포트 '{self.name}' (from {self.source_module}) — "
+                f"대상의 정의 조건 [{self.def_cond}]이(가) 임포트 조건 "
+                f"[{self.use_cond}]에서 보장되지 않음 (반례: {self.witness})"
+            )
+        return (
+            f"cfg-stripped 참조 '{self.name}' — 정의 조건 [{self.def_cond}]이(가) "
+            f"사용 조건 [{self.use_cond}]에서 보장되지 않음 (반례: {self.witness})"
+        )
+
+    def format(self) -> str:
+        return f"{self.path}:{self.lineno}:{self.col}: {self.code} {self.message()}"
+
+
+class _UseCollector:
+    def __init__(self, def_conds, path):
+        self.def_conds = def_conds
+        self.candidates = set(def_conds)
+        self.path = path
+        self.findings = []
+        self.scopes = []  # (kind, locals, globals)
+
+    def run(self, module):
+        for s in module.body:
+            self._visit(s, _TRUE)
+        return self.findings
+
+    def _decorator_cfg(self, node):
+        c = _TRUE
+        for d in node.decorator_list:
+            p = _cfg_pred(d)
+            if p is not None:
+                c = _and(c, p)
+        return c
+
+    def _defaults(self, args, cond):
+        for d in args.defaults:
+            self._visit(d, cond)
+        for d in args.kw_defaults:
+            if d is not None:
+                self._visit(d, cond)
+        # 애너테이션(PEP 649 지연)은 검사하지 않음.
+
+    def _visit(self, node, cond):
+        t = type(node)
+
+        if t in (ast.FunctionDef, ast.AsyncFunctionDef):
+            body_cond = _and(cond, self._decorator_cfg(node))
+            for d in node.decorator_list:
+                self._visit(d, body_cond)
+            self._defaults(node.args, body_cond)
+            self.scopes.append(("func", *_scope_of(node)))
+            for s in node.body:
+                self._visit(s, body_cond)
+            self.scopes.pop()
+            return
+
+        if t is ast.Lambda:
+            self._defaults(node.args, cond)
+            self.scopes.append(("func", _arg_names(node.args), set()))
+            self._visit(node.body, cond)
+            self.scopes.pop()
+            return
+
+        if t is ast.ClassDef:
+            body_cond = _and(cond, self._decorator_cfg(node))
+            for d in node.decorator_list:
+                self._visit(d, body_cond)
+            for b in node.bases:
+                self._visit(b, body_cond)
+            for k in node.keywords:
+                self._visit(k.value, body_cond)
+            self.scopes.append(("class", *_scope_of(node)))
+            for s in node.body:
+                self._visit(s, body_cond)
+            self.scopes.pop()
+            return
+
+        if t in (ast.ListComp, ast.SetComp, ast.GeneratorExp, ast.DictComp):
+            self.scopes.append(("comp", _comp_targets(node), set()))
+            for gen in node.generators:
+                self._visit(gen.iter, cond)
+                for c in gen.ifs:
+                    self._visit(c, cond)
+            if t is ast.DictComp:
+                self._visit(node.key, cond)
+                self._visit(node.value, cond)
+            else:
+                self._visit(node.elt, cond)
+            self.scopes.pop()
+            return
+
+        if t is ast.AnnAssign:  # 애너테이션 건너뛰고 값만
+            if node.value is not None:
+                self._visit(node.value, cond)
+            return
+
+        if t is ast.If:
+            self._visit(node.test, cond)
+            p = _cfg_pred(node.test)
+            tcond = _and(cond, p) if p is not None else cond
+            econd = _and(cond, Not(p)) if p is not None else cond
+            for s in node.body:
+                self._visit(s, tcond)
+            for s in node.orelse:
+                self._visit(s, econd)
+            return
+
+        if t in (ast.With, ast.AsyncWith):
+            for it in node.items:
+                self._visit(it.context_expr, cond)
+                if it.optional_vars is not None:
+                    self._visit(it.optional_vars, cond)
+            p = _cfg_pred(node.items[0].context_expr) if len(node.items) == 1 else None
+            bcond = _and(cond, p) if p is not None else cond
+            for s in node.body:
+                self._visit(s, bcond)
+            return
+
+        if t is ast.Match:
+            self._visit(node.subject, cond)
+            for case in node.cases:
+                p = _cfg_pred(case.guard) if case.guard is not None else None
+                if case.guard is not None and p is None:
+                    self._visit(case.guard, cond)
+                bcond = _and(cond, p) if p is not None else cond
+                for s in case.body:
+                    self._visit(s, bcond)
+            return
+
+        if t is ast.Name:
+            if isinstance(node.ctx, ast.Load):
+                self._check(node, cond)
+            return
+
+        for child in ast.iter_child_nodes(node):
+            self._visit(child, cond)
+
+    def _check(self, node, cond):
+        name = node.id
+        if name not in self.candidates:
+            return
+        for depth, (kind, locs, glbs) in enumerate(reversed(self.scopes)):
+            if kind == "class" and depth != 0:
+                continue  # 클래스 스코프는 중첩 함수에서 보이지 않음
+            if name in glbs:
+                break  # global 선언 → 모듈 심볼 참조로 확정
+            if name in locs:
+                return  # 로컬이 가림 → 모듈 심볼 아님
+        kind, wit = _find_witness(cond, self.def_conds[name])
+        if kind == "witness":
+            self.findings.append(Finding(
+                name, node.lineno, node.col_offset,
+                str(cond), str(self.def_conds[name]), _render_witness(wit), self.path,
+            ))
+
+
+# ── cross-module 오케스트레이션 ─────────────────────────────────────────────
+class _Analyzer:
+    """파일 간 import를 추적하며 린트. 모듈별 정의 조건을 캐시한다."""
+
+    def __init__(self, roots):
+        self.roots = roots
+        self._cache = {}        # abspath -> full_def_conds
+        self._inprogress = set()
+
+    def _full_defs(self, path):
+        ap = os.path.abspath(path)
+        if ap in self._cache:
+            return self._cache[ap]
+        if ap in self._inprogress:  # 순환 import 가드
+            return {}
+        self._inprogress.add(ap)
+        try:
+            with open(ap, encoding="utf-8") as f:
+                tree = ast.parse(f.read(), ap)
+            full = _full_def_conditions(_DefCollector().run(tree))
+        except (OSError, SyntaxError):
+            full = {}
+        self._inprogress.discard(ap)
+        self._cache[ap] = full
+        return full
+
+    def lint_tree(self, tree, path):
+        dc = _DefCollector()
+        raw = dc.run(tree)
+        findings = _UseCollector(_def_conditions(raw), path).run(tree)
+        findings.extend(self._import_findings(dc, path))
+        findings.sort(key=lambda f: (f.lineno, f.col))
+        return findings
+
+    def _import_findings(self, dc, path):
+        out = []
+        for module, level, names, cond, lineno, col in dc.from_imports:
+            target = _resolve(path, module, level, self.roots)
+            if target is None:
+                continue
+            tgt = self._full_defs(target)
+            label = ("." * level) + (module or "")
+            for name, asname in names:
+                dcond = tgt.get(name)
+                if dcond is None:  # 대상에 없음(서브모듈/불명) → 스킵
+                    continue
+                kind, wit = _find_witness(cond, dcond)
+                if kind == "witness":
+                    out.append(Finding(
+                        asname or name, lineno, col, str(cond), str(dcond),
+                        _render_witness(wit), path, kind="import", source_module=label,
+                    ))
+        return out
+
+
+# ── 공개 API ────────────────────────────────────────────────────────────────
+def lint_source(source: str, path: str = "<source>", *, roots=None):
+    """소스 문자열을 린트. roots를 주면 cross-module import도 검사한다."""
+    tree = ast.parse(source, path)
+    return _Analyzer(roots or []).lint_tree(tree, path)
+
+
+def lint_file(path: str, *, roots=None):
+    """파일을 린트(cross-module 포함). roots 미지정 시 패키지 루트를 추정."""
+    analyzer = _Analyzer(roots or _default_roots([path]))
+    with open(path, encoding="utf-8") as f:  # 코딩 쿠키 무시 — 스트리핑 전 소스 분석
+        tree = ast.parse(f.read(), path)
+    return analyzer.lint_tree(tree, path)
+
+
+def check_paths(paths, *, roots=None, stream=sys.stdout) -> int:
+    analyzer = _Analyzer(roots or _default_roots(paths))
+    total = 0
+    for p in paths:
+        with open(p, encoding="utf-8") as f:
+            tree = ast.parse(f.read(), p)
+        for finding in analyzer.lint_tree(tree, p):
+            print(finding.format(), file=stream)
+            total += 1
+    return total
+
+
+def _main(argv=None) -> int:
+    import argparse
+    import importlib
+
+    ap = argparse.ArgumentParser(prog="python -m ycfg.lint",
+                                 description="cfg로 잘려나갈 수 있는 참조를 검출")
+    ap.add_argument("paths", nargs="+", help="검사할 .py 파일들")
+    ap.add_argument(
+        "-s", "--setup", action="append", default=[], metavar="MODULE",
+        help="검사 전에 import할 모듈(여기서 register_feature_group 등으로 "
+             "feature 선언을 등록하면 그룹 배타가 정밀 반영됨). 반복 가능.",
+    )
+    ns = ap.parse_args(argv)
+    for mod in ns.setup:
+        importlib.import_module(mod)  # 부작용으로 feature/그룹 선언 등록
+    n = check_paths(ns.paths)
+    print(f"\n{n}건 발견" if n else "\n문제 없음")
+    return 1 if n else 0
+
+
+if __name__ == "__main__":
+    sys.exit(_main())

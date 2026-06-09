@@ -1,0 +1,474 @@
+"""stdlib unittest만 사용(외부 의존성 0). `python -m unittest`로 실행."""
+
+import os
+import sys
+import textwrap
+import unittest
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(__file__)))
+
+import ycfg
+from ycfg import all_, any_, cfg, enabled, feature, flag, not_, parse
+from ycfg._cfgset import CfgSet
+
+
+class TestPredicate(unittest.TestCase):
+    def setUp(self):
+        # unix + target_os=linux + feature=fast 인 가짜 집합
+        self.cs = CfgSet(
+            flags={"unix", "debug_assertions"},
+            pairs={"target_os": {"linux"}, "feature": {"fast"}},
+        )
+
+    def test_flag_and_kv(self):
+        self.assertTrue(flag("unix").eval(self.cs))
+        self.assertFalse(flag("windows").eval(self.cs))
+        self.assertTrue(feature("fast").eval(self.cs))
+        self.assertFalse(feature("slow").eval(self.cs))
+
+    def test_combinators(self):
+        self.assertTrue(all_("unix", ("target_os", "linux")).eval(self.cs))
+        self.assertFalse(all_("unix", "windows").eval(self.cs))
+        self.assertTrue(any_("windows", "unix").eval(self.cs))
+        self.assertTrue(not_("windows").eval(self.cs))
+
+    def test_operators(self):
+        self.assertTrue((flag("unix") & feature("fast")).eval(self.cs))
+        self.assertTrue((flag("windows") | flag("unix")).eval(self.cs))
+        self.assertTrue((~flag("windows")).eval(self.cs))
+
+    def test_parser_roundtrip(self):
+        p = parse('all(unix, not(test), any(feature = "fast", feature = "slow"))')
+        self.assertTrue(p.eval(self.cs))
+        # __str__가 다시 파싱 가능한 형태를 내는지
+        self.assertEqual(parse(str(p)), p)
+
+    def test_parser_errors(self):
+        with self.assertRaises(SyntaxError):
+            parse("all(unix")  # 괄호 미닫힘
+        with self.assertRaises(SyntaxError):
+            parse("target_os = unix")  # 따옴표 없는 값
+
+
+class TestRuntime(unittest.TestCase):
+    def test_enabled_matches_platform(self):
+        # 현재 플랫폼에서 unix/windows 중 하나는 참이어야 한다.
+        self.assertEqual(enabled("unix"), os.name == "posix")
+        self.assertNotEqual(enabled("unix"), enabled("windows"))
+
+    def test_cfg_as_bool(self):
+        self.assertIsInstance(bool(cfg("unix")), bool)
+
+    def test_decorator_strip(self):
+        @cfg("not(all(unix, windows))")  # 항상 참(unix와 windows 동시 불가)
+        def keep():
+            return 1
+
+        self.assertEqual(keep(), 1)
+
+        @cfg("all(unix, windows)")  # 항상 거짓
+        def drop():
+            return 2
+
+        with self.assertRaises(ycfg.StrippedError):
+            drop()
+
+    def test_prune_removes_poison(self):
+        ns = {}
+        exec("from ycfg import cfg\n@cfg('all(unix, windows)')\ndef gone():\n    pass\n", ns)
+        self.assertIn("gone", ns)
+        ycfg.prune(ns)
+        self.assertNotIn("gone", ns)
+
+
+class TestCfgAttr(unittest.TestCase):
+    def test_runtime_true_applies(self):
+        from ycfg import cfg_attr
+
+        def triple(f):
+            return lambda *a, **k: f(*a, **k) * 3
+
+        @cfg_attr("any(unix, windows)", triple)  # 항상 참
+        def g():
+            return 2
+
+        self.assertEqual(g(), 6)
+
+    def test_runtime_false_skips(self):
+        from ycfg import cfg_attr
+
+        def boom(f):
+            raise AssertionError("적용되면 안 됨")
+
+        @cfg_attr("all(unix, windows)", boom)  # 항상 거짓
+        def h():
+            return 2
+
+        self.assertEqual(h(), 2)
+
+
+class TestHookStripping(unittest.TestCase):
+    """Tier C: 컴파일 이전 AST 스트리핑 — 의미적으로 유효할 필요가 없다."""
+
+    def _strip_and_compile(self, source):
+        import ast
+
+        from ycfg._hook import strip_tree
+        from ycfg._state import active
+
+        tree = strip_tree(ast.parse(source), active())  # _fix_empty 포함(프로덕션 경로)
+        return compile(tree, "<test>", "exec")
+
+    def test_false_block_removed_before_compile(self):
+        always_false = "all(unix, windows)"
+        src = textwrap.dedent(f"""
+            from ycfg import cfg
+            with cfg({always_false!r}):
+                return 5      # 스트리핑 안 되면 SyntaxError
+            X = 1
+        """)
+        with self.assertRaises(SyntaxError):
+            compile(src, "<raw>", "exec")  # 스트리핑 전: 컴파일 불가
+        ns = {}
+        exec(self._strip_and_compile(src), ns)  # 스트리핑 후: 정상
+        self.assertEqual(ns["X"], 1)
+
+    def test_true_block_inlined(self):
+        always_true = "any(unix, windows)"
+        src = textwrap.dedent(f"""
+            from ycfg import cfg
+            with cfg({always_true!r}):
+                Y = 7
+        """)
+        ns = {}
+        exec(self._strip_and_compile(src), ns)
+        self.assertEqual(ns["Y"], 7)
+
+    def test_false_decorated_def_removed(self):
+        src = textwrap.dedent("""
+            from ycfg import cfg
+            @cfg('all(unix, windows)')
+            def gone():
+                return 1
+        """)
+        ns = {}
+        exec(self._strip_and_compile(src), ns)
+        self.assertNotIn("gone", ns)  # 이름 자체가 없음
+
+    def test_if_cfg_strips_untaken_branch(self):
+        src = textwrap.dedent("""
+            from ycfg import cfg
+            if cfg('any(unix, windows)'):
+                R = 'taken'
+            else:
+                return 1      # 안 택한 가지: 스트리핑 안 되면 SyntaxError
+        """)
+        with self.assertRaises(SyntaxError):
+            compile(src, "<raw>", "exec")
+        ns = {}
+        exec(self._strip_and_compile(src), ns)
+        self.assertEqual(ns["R"], "taken")
+
+    def test_cfg_attr_true_applies(self):
+        src = textwrap.dedent("""
+            import functools
+            @cfg_attr('any(unix, windows)', functools.cache)
+            def f(x):
+                return x
+        """)
+        ns = {}
+        exec(self._strip_and_compile(src), ns)
+        self.assertTrue(hasattr(ns["f"], "cache_info"))  # @functools.cache 적용됨
+
+    def test_cfg_attr_false_drops(self):
+        src = textwrap.dedent("""
+            import functools
+            @cfg_attr('all(unix, windows)', functools.cache)
+            def f(x):
+                return x
+        """)
+        ns = {}
+        exec(self._strip_and_compile(src), ns)
+        self.assertFalse(hasattr(ns["f"], "cache_info"))  # 속성 미적용
+
+    def test_cfg_attr_multiple_and_nested(self):
+        # 다중 속성 + 중첩 cfg_attr: 바깥·안쪽 모두 참일 때만 둘 다 적용
+        src = textwrap.dedent("""
+            import functools
+            def tag_a(f): f.a = True; return f
+            @cfg_attr('any(unix, windows)', tag_a,
+                      cfg_attr('any(unix, windows)', functools.cache))
+            def f(x):
+                return x
+        """)
+        ns = {}
+        exec(self._strip_and_compile(src), ns)
+        self.assertTrue(getattr(ns["f"], "a", False))      # 다중: tag_a 적용
+        self.assertTrue(hasattr(ns["f"], "cache_info"))    # 중첩: cache 적용
+
+    def test_cfg_attr_nested_inner_false(self):
+        src = textwrap.dedent("""
+            import functools
+            @cfg_attr('any(unix, windows)', cfg_attr('all(unix, windows)', functools.cache))
+            def f(x):
+                return x
+        """)
+        ns = {}
+        exec(self._strip_and_compile(src), ns)
+        self.assertFalse(hasattr(ns["f"], "cache_info"))   # 안쪽 거짓 → 미적용
+
+    def test_match_arm_gating(self):
+        src = textwrap.dedent("""
+            from ycfg import cfg
+            def pick(v):
+                match v:
+                    case 1 if cfg('all(unix, windows)'):   # 항상 거짓 → 암 삭제
+                        return undefined_arm
+                    case 1 if cfg('any(unix, windows)'):   # 항상 참 → guard 제거
+                        return 'one'
+                    case _:
+                        return 'other'
+        """)
+        ns = {}
+        exec(self._strip_and_compile(src), ns)
+        self.assertEqual(ns["pick"](1), "one")
+        self.assertEqual(ns["pick"](2), "other")
+
+    def test_cfg_block_inside_try_with_empty_fixup(self):
+        # try 본문의 유일한 문장이 거짓 cfg 블록 → 삭제되면 본문이 빈다 → pass 보정
+        src = textwrap.dedent("""
+            from ycfg import cfg
+            def g():
+                try:
+                    with cfg('all(unix, windows)'):   # 삭제됨
+                        return undefined_call()
+                except Exception:
+                    return 'handled'
+                return 'done'
+        """)
+        ns = {}
+        exec(self._strip_and_compile(src), ns)  # 빈 try 본문이 pass로 보정되어 컴파일됨
+        self.assertEqual(ns["g"](), "done")
+
+
+class TestFeatureGroups(unittest.TestCase):
+    """상호 배타적 feature 그룹(PyTorch cpu/cu126/... 스타일)."""
+
+    GROUP = "accel_test"
+    MEMBERS = ["cpu_t", "cu126_t", "cu128_t"]
+
+    @classmethod
+    def setUpClass(cls):
+        ycfg.register_feature_group(cls.GROUP, cls.MEMBERS, default="cpu_t")
+
+    def tearDown(self):
+        from ycfg import _features
+
+        _features._forced_on.clear()
+        _features._forced_off.clear()
+        ycfg.rebuild()
+
+    def _pairs(self):
+        ycfg.rebuild()
+        return ycfg.active_cfgs()["pairs"]
+
+    def test_default_when_none_selected(self):
+        pairs = self._pairs()
+        self.assertEqual(pairs.get(self.GROUP), ["cpu_t"])
+        self.assertIn("cpu_t", pairs.get("feature", []))
+
+    def test_explicit_is_exclusive(self):
+        ycfg.enable("cu128_t")
+        pairs = self._pairs()
+        self.assertEqual(pairs.get(self.GROUP), ["cu128_t"])
+        self.assertIn("cu128_t", pairs.get("feature", []))
+        self.assertNotIn("cpu_t", pairs.get("feature", []))  # 배타: default 비활성
+
+    def test_conflict_raises(self):
+        ycfg.enable("cu126_t", "cu128_t")
+        ycfg.rebuild()
+        with self.assertRaises(ycfg.CfgConflict):
+            ycfg.active_cfgs()
+
+
+class TestCodec(unittest.TestCase):
+    """Tier C 대안: 소스 코덱 — install() 없이 코딩 쿠키로 스트리핑."""
+
+    def test_codec_decode_strips(self):
+        from ycfg import codec
+
+        codec.register()
+        src = (
+            "# coding: ycfg\n"
+            "if cfg('all(unix, windows)'):\n"   # 항상 거짓
+            "    return 1\n"
+            "Z = 5\n"
+        )
+        out = src.encode("utf-8").decode("ycfg")
+        self.assertNotIn("return", out)  # 거짓 가지 삭제됨
+        self.assertIn("Z = 5", out)
+
+    def test_codec_via_compile_bytes(self):
+        from ycfg import codec
+
+        codec.register()
+        raw = (
+            "# coding: ycfg\n"
+            "if cfg('all(unix, windows)'):\n"
+            "    return 1\n"          # 스트리핑 안 되면 compile에서 SyntaxError
+            "W = 9\n"
+        ).encode("utf-8")
+        ns = {}
+        exec(compile(raw, "<codec>", "exec"), ns)  # compile(bytes)가 코덱 경유
+        self.assertEqual(ns["W"], 9)
+
+
+class TestLint(unittest.TestCase):
+    """cfg-aware 린터: 잘린 심볼 참조 정적 검출."""
+
+    def _names(self, src):
+        return sorted(f.name for f in ycfg.lint.lint_source(src))
+
+    def test_unguarded_reference_flagged(self):
+        src = textwrap.dedent("""
+            from ycfg import cfg
+            @cfg('unix')
+            def helper(): ...
+            def use():
+                return helper()   # not(unix)에서 helper 없음
+        """)
+        self.assertEqual(self._names(src), ["helper"])
+
+    def test_guarded_reference_ok(self):
+        src = textwrap.dedent("""
+            from ycfg import cfg
+            @cfg('unix')
+            def helper(): ...
+            def use():
+                if cfg('unix'):
+                    return helper()
+                else:
+                    return None
+        """)
+        self.assertEqual(self._names(src), [])
+
+    def test_same_decorator_ok(self):
+        src = textwrap.dedent("""
+            from ycfg import cfg
+            @cfg('unix')
+            def helper(): ...
+            @cfg('unix')
+            def use():
+                return helper()   # 함께 잘림
+        """)
+        self.assertEqual(self._names(src), [])
+
+    def test_local_shadow_not_flagged(self):
+        src = textwrap.dedent("""
+            from ycfg import cfg
+            @cfg('unix')
+            def helper(): ...
+            def use(helper):     # 파라미터가 가림
+                return helper
+        """)
+        self.assertEqual(self._names(src), [])
+
+    def test_unconditional_def_never_flagged(self):
+        src = textwrap.dedent("""
+            from ycfg import cfg
+            def helper(): ...     # 무조건 정의
+            def use():
+                return helper()
+        """)
+        self.assertEqual(self._names(src), [])
+
+    def test_mutually_exclusive_variant_flagged(self):
+        src = textwrap.dedent("""
+            from ycfg import cfg
+            @cfg('feature = "cu126"')
+            def k126(): ...
+            def use():
+                if cfg('feature = "cu128"'):
+                    return k126()
+        """)
+        self.assertEqual(self._names(src), ["k126"])
+
+    def test_all_variants_defined_no_false_positive(self):
+        ycfg.register_feature_group("accel_lint", ["cpu_l", "cu_l"], default="cpu_l")
+        self.addCleanup(ycfg.rebuild)
+        src = textwrap.dedent("""
+            from ycfg import cfg
+            if cfg('feature = "cpu_l"'):
+                def kern(): return 1
+            elif cfg('feature = "cu_l"'):
+                def kern(): return 2
+            def use():
+                return kern()
+        """)
+        self.assertEqual(self._names(src), [])
+
+
+class TestCrossModule(unittest.TestCase):
+    """cross-module: `from .backend import x` 를 대상 모듈 정의 조건과 대조."""
+
+    def _pkg(self, files):
+        import tempfile
+
+        d = tempfile.mkdtemp()
+        self.addCleanup(lambda: __import__("shutil").rmtree(d, ignore_errors=True))
+        os.makedirs(os.path.join(d, "app"))
+        open(os.path.join(d, "app", "__init__.py"), "w").close()
+        for name, content in files.items():
+            with open(os.path.join(d, "app", name), "w") as f:
+                f.write(textwrap.dedent(content))
+        return d
+
+    BACKEND = """
+        from ycfg import cfg
+        @cfg('unix')
+        def posix_api(): ...
+        def always_here(): ...
+    """
+
+    def test_unguarded_import_flagged(self):
+        d = self._pkg({
+            "backend.py": self.BACKEND,
+            "consumer.py": """
+                from .backend import always_here, posix_api
+                def use(): return posix_api()
+            """,
+        })
+        findings = ycfg.lint.lint_file(os.path.join(d, "app", "consumer.py"))
+        self.assertEqual([(f.name, f.kind) for f in findings], [("posix_api", "import")])
+        self.assertEqual(findings[0].code, "YCFG002")
+
+    def test_guarded_import_ok(self):
+        d = self._pkg({
+            "backend.py": self.BACKEND,
+            "consumer.py": """
+                from ycfg import cfg
+                if cfg('unix'):
+                    from .backend import posix_api
+                def use():
+                    if cfg('unix'):
+                        return posix_api()
+                    return None
+            """,
+        })
+        findings = ycfg.lint.lint_file(os.path.join(d, "app", "consumer.py"))
+        self.assertEqual(findings, [])
+
+    def test_unconditional_import_ok(self):
+        d = self._pkg({
+            "backend.py": self.BACKEND,
+            "consumer.py": """
+                from .backend import always_here
+                def use(): return always_here()
+            """,
+        })
+        findings = ycfg.lint.lint_file(os.path.join(d, "app", "consumer.py"))
+        self.assertEqual(findings, [])
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

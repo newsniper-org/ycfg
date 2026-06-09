@@ -1,0 +1,28 @@
+# PEP 621 표준 메타데이터만 사용 → build tool-agnostic.
+# 아래 [build-system]의 백엔드는 한 줄만 바꾸면 hatchling/flit/pdm 등으로 교체
+# 가능하다(모든 패키지 정보는 표준 [project] 테이블에 있으므로). 런타임 의존성은 0.
+
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "ycfg"
+version = "0.1.0"
+description = "Rust #[cfg(...)] 스타일 조건부 컴파일을 Python(>=3.14)에서 흉내내기"
+readme = "README.md"
+requires-python = ">=3.14"
+license = "Unlicense"          # public domain 헌정 (SPDX, PEP 639)
+license-files = ["UNLICENSE"]
+authors = [{ name = "ybi", email = "yeun0908@gmail.com" }]
+dependencies = []  # 외부 의존성 없음 (stdlib만)
+
+# Cargo [features] ↔ Python extras. 각 extra가 끌어오는 패키지가 설치돼 있으면
+# ycfg는 해당 feature를 활성으로 본다(load_features_from_distribution("ycfg")).
+[project.optional-dependencies]
+fast = ["orjson>=3"]          # cfg(feature = "fast")
+cli = ["rich>=13"]            # cfg(feature = "cli")
+dev = []                      # 테스트는 stdlib unittest만 → 추가 의존성 없음
+
+[tool.setuptools]
+packages = ["ycfg"]           # flat-layout 자동탐색이 demo/·tests/를 집지 않도록 명시
