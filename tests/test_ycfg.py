@@ -619,5 +619,92 @@ class TestLSP(unittest.TestCase):
         self.assertEqual(notes[-1], {"uri": "file:///x.py", "diagnostics": []})
 
 
+class TestCodeActions(unittest.TestCase):
+    SRC = (
+        "from ycfg import cfg\n"
+        "@cfg('unix')\n"
+        "def helper(): ...\n"
+        "def use():\n"
+        "    return helper()\n"
+    )
+
+    def _replies(self, raw):
+        import json
+
+        out, i = [], 0
+        while True:
+            h = raw.find("Content-Length:", i)
+            if h < 0:
+                break
+            start = raw.find("\r\n\r\n", h) + 4
+            length = int(raw[h + len("Content-Length:"):raw.find("\r\n", h)].strip())
+            body = raw[start:start + length]
+            i = start + length
+            out.append(json.loads(body))
+        return out
+
+    def _apply(self, text, edit):
+        # 표준 LSP TextEdit 적용: (sl,sc)..(el,ec) 구간을 newText로 치환.
+        lines = text.split("\n")
+        r = edit["range"]
+        sl, sc = r["start"]["line"], r["start"]["character"]
+        el, ec = r["end"]["line"], r["end"]["character"]
+        head = "".join(ln + "\n" for ln in lines[:sl]) + lines[sl][:sc]
+        tail = lines[el][ec:] + "".join("\n" + ln for ln in lines[el + 1:])
+        return head + edit["newText"] + tail
+
+    def _get_actions(self):
+        import io
+
+        from ycfg import lsp
+
+        msgs = [
+            {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}},
+            {"jsonrpc": "2.0", "method": "textDocument/didOpen", "params": {
+                "textDocument": {"uri": "file:///x.py", "text": self.SRC}}},
+            {"jsonrpc": "2.0", "id": 2, "method": "textDocument/codeAction", "params": {
+                "textDocument": {"uri": "file:///x.py"},
+                "range": {"start": {"line": 4, "character": 0},
+                          "end": {"line": 4, "character": 20}},
+                "context": {"diagnostics": []}}},
+        ]
+
+        def frame(o):
+            import json
+
+            d = json.dumps(o).encode("utf-8")
+            return b"Content-Length: %d\r\n\r\n" % len(d) + d
+
+        inp = io.BytesIO(b"".join(frame(m) for m in msgs))
+        out = io.BytesIO()
+        lsp._Server(inp, out).serve()
+        replies = self._replies(out.getvalue().decode("utf-8"))
+        return next(r["result"] for r in replies if r.get("id") == 2)
+
+    def test_offers_both_actions(self):
+        actions = self._get_actions()
+        titles = [a["title"] for a in actions]
+        self.assertEqual(len(actions), 2)
+        self.assertTrue(any("Guard with" in t for t in titles), titles)
+        self.assertTrue(any("Add `@cfg" in t and "`use`" in t for t in titles), titles)
+        self.assertTrue(all(a["kind"] == "quickfix" for a in actions))
+
+    def test_guard_edit_fixes_diagnostic(self):
+        actions = self._get_actions()
+        guard = next(a for a in actions if "Guard with" in a["title"])
+        edit = guard["edit"]["changes"]["file:///x.py"][0]
+        fixed = self._apply(self.SRC, edit)
+        # 적용 후 더 이상 YCF 진단이 없어야 한다.
+        self.assertEqual(ycfg.lint.lint_source(fixed, "x.py"), [], fixed)
+        self.assertIn('if cfg("unix"):', fixed)
+
+    def test_decorator_edit_fixes_diagnostic(self):
+        actions = self._get_actions()
+        deco = next(a for a in actions if "Add `@cfg" in a["title"])
+        edit = deco["edit"]["changes"]["file:///x.py"][0]
+        fixed = self._apply(self.SRC, edit)
+        self.assertEqual(ycfg.lint.lint_source(fixed, "x.py"), [], fixed)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

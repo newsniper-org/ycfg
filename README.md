@@ -156,6 +156,16 @@ feature 그룹 선언은 `initializationOptions.setup`(모듈 이름 배열) 또
 `YCFG_LINT_SETUP`로 주입한다. 좌표는 ASCII 식별자 기준이다(비-ASCII 줄에서는
 utf-16 환산이 어긋날 수 있음).
 
+**코드 액션(quickfix)**: 진단 위에서 다음 자동 수정을 제공한다(`codeActionProvider`).
+
+- `Guard with `if cfg("…")`` — 참조/임포트를 감싸는 문장을 `if cfg("<정의조건>"):`
+  블록으로 감싼다.
+- `Add `@cfg("…")` to `<fn>`` — 참조를 감싼 함수에 `@cfg("<정의조건>")`를 붙여 함께
+  잘리게 한다.
+
+조건 문자열은 대상 심볼의 정의 조건을 단순화해 채운다(예: `any(unix)` → `unix`).
+적용하면 해당 cfg-stripped 진단이 사라진다.
+
 같은 소스가 훅/코덱이 없으면 런타임(A/B)으로 degrade하고, `install()` 또는
 `# coding: ycfg`로 컴파일 이전 스트리핑(C)으로 승격된다.
 

@@ -22,6 +22,7 @@ import sys
 from urllib.parse import unquote, urlparse
 from urllib.request import pathname2url, url2pathname
 
+from ._predicate import All, Any, Not, parse
 from .lint import _Analyzer, _default_roots, _env_setup, load_setup
 
 SEVERITY_ERROR = 1
@@ -80,6 +81,93 @@ def diagnostics(source: str, path: str, roots=None) -> list:
     return [to_diagnostic(f) for f in analyzer.lint_tree(tree, path)]
 
 
+def _simplify(p):
+    """all(x)/any(x) → x 로 단조 단순화(가드 문자열을 간결하게)."""
+    if isinstance(p, (All, Any)):
+        sub = [_simplify(x) for x in p.preds]
+        if len(sub) == 1:
+            return sub[0]
+        return type(p)(tuple(sub))
+    if isinstance(p, Not):
+        return Not(_simplify(p.pred))
+    return p
+
+
+def _cond_str(def_cond_text: str) -> str:
+    try:
+        return str(_simplify(parse(def_cond_text)))
+    except SyntaxError:
+        return def_cond_text
+
+
+def _enclosing(tree, line):
+    """1-기반 line을 감싸는 (가장 안쪽 statement, 가장 안쪽 FunctionDef)."""
+    best_stmt = None
+    func = None
+    for node in ast.walk(tree):
+        end = getattr(node, "end_lineno", None)
+        if end is None or not isinstance(node, ast.stmt):
+            continue
+        if not (node.lineno <= line <= end):
+            continue
+        if best_stmt is None or node.lineno > best_stmt.lineno:
+            best_stmt = node
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            if func is None or node.lineno > func.lineno:
+                func = node
+    return best_stmt, func
+
+
+def _edit(sl, sc, el, ec, new_text):
+    return {
+        "range": {"start": {"line": sl, "character": sc},
+                  "end": {"line": el, "character": ec}},
+        "newText": new_text,
+    }
+
+
+def _wrap_edit(text, stmt, cond):
+    """stmt를 `if cfg("cond"):` 블록으로 감싸는 TextEdit."""
+    lines = text.split("\n")
+    a, b = stmt.lineno - 1, stmt.end_lineno - 1
+    indent = " " * stmt.col_offset
+    new = [f'{indent}if cfg("{cond}"):']
+    new.extend("    " + ln for ln in lines[a:b + 1])
+    return _edit(a, 0, b, len(lines[b]), "\n".join(new))
+
+
+def _decorator_edit(func, cond):
+    """func 위에 `@cfg("cond")` 데코레이터를 추가하는 TextEdit."""
+    first = func.decorator_list[0].lineno if func.decorator_list else func.lineno
+    line0 = first - 1
+    indent = " " * func.col_offset
+    return _edit(line0, 0, line0, 0, f'{indent}@cfg("{cond}")\n')
+
+
+def _action(title, uri, edit, diag):
+    return {
+        "title": title,
+        "kind": "quickfix",
+        "diagnostics": [diag],
+        "edit": {"changes": {uri: [edit]}},
+    }
+
+
+def _actions_for(finding, tree, text, uri):
+    cond = _cond_str(finding.def_cond)
+    diag = to_diagnostic(finding)
+    stmt, func = _enclosing(tree, finding.lineno)
+    actions = []
+    if stmt is not None and not isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+        actions.append(_action(
+            f'Guard with `if cfg("{cond}")`', uri, _wrap_edit(text, stmt, cond), diag))
+    if func is not None and finding.kind in ("use", "attr"):
+        actions.append(_action(
+            f'Add `@cfg("{cond}")` to `{func.name}`', uri,
+            _decorator_edit(func, cond), diag))
+    return actions
+
+
 class _Server:
     """stdio JSON-RPC 루프. 테스트를 위해 임의의 바이트 스트림을 받는다."""
 
@@ -88,6 +176,7 @@ class _Server:
         self.w = wstream
         self.roots = None
         self._shutdown = False
+        self.docs = {}  # uri -> 현재 텍스트(코드 액션용)
 
     # ── 프레이밍 ──────────────────────────────────────────────────────
     def _read(self):
@@ -139,7 +228,10 @@ class _Server:
             opts = (msg.get("params") or {}).get("initializationOptions") or {}
             load_setup(list(opts.get("setup") or []) + _env_setup())
             self._reply(msg.get("id"), {
-                "capabilities": {"textDocumentSync": 1},  # 1 = Full
+                "capabilities": {
+                    "textDocumentSync": 1,  # 1 = Full
+                    "codeActionProvider": True,
+                },
                 "serverInfo": {"name": "ycfg-lsp"},
             })
         elif method in (
@@ -148,8 +240,11 @@ class _Server:
             "textDocument/didSave",
         ):
             self._lint_doc(msg.get("params") or {}, method)
+        elif method == "textDocument/codeAction":
+            self._reply(msg.get("id"), self._code_actions(msg.get("params") or {}))
         elif method == "textDocument/didClose":
             uri = (msg["params"]["textDocument"]["uri"])
+            self.docs.pop(uri, None)
             self._notify("textDocument/publishDiagnostics",
                          {"uri": uri, "diagnostics": []})
         elif method == "shutdown":
@@ -170,9 +265,34 @@ class _Server:
                     text = f.read()
             except OSError:
                 return
+        self.docs[uri] = text
         roots = self.roots if self.roots is not None else _default_roots([path])
         self._notify("textDocument/publishDiagnostics",
                      {"uri": uri, "diagnostics": diagnostics(text, path, roots)})
+
+    # ── 코드 액션 ─────────────────────────────────────────────────────
+    def _code_actions(self, params):
+        td = params.get("textDocument") or {}
+        uri = td.get("uri")
+        rng = params.get("range") or {}
+        if not uri or uri not in self.docs:
+            return []
+        path = uri_to_path(uri)
+        text = self.docs[uri]
+        roots = self.roots if self.roots is not None else _default_roots([path])
+        try:
+            tree = ast.parse(text, path)
+            findings = _Analyzer(roots).lint_tree(tree, path)
+        except SyntaxError:
+            return []
+        lo = (rng.get("start") or {}).get("line", 0)
+        hi = (rng.get("end") or {}).get("line", lo)
+        actions = []
+        for f in findings:
+            if not (lo <= f.lineno - 1 <= hi):
+                continue
+            actions.extend(_actions_for(f, tree, text, uri))
+        return actions
 
     @staticmethod
     def _extract_text(params, method):
