@@ -22,7 +22,25 @@ dependencies = []  # 외부 의존성 없음 (stdlib만)
 [project.optional-dependencies]
 fast = ["orjson>=3"]          # cfg(feature = "fast")
 cli = ["rich>=13"]            # cfg(feature = "cli")
+flake8 = ["flake8>=6"]        # flake8 플러그인을 쓰려면(런타임 의존성 아님)
 dev = []                      # 테스트는 stdlib unittest만 → 추가 의존성 없음
+
+# 독립 실행 CLI — ruff 사용자/pre-commit/CI용. 출력은 ruff와 동일한
+# `path:line:col: CODE message` 형식이라 에디터/도구와 호환된다.
+[project.scripts]
+ycfg-lint = "ycfg.lint:main"
+
+# flake8 플러그인(코드 접두사 YCF; flake8 규칙상 대문자 1–3자여야 함).
+# ruff에는 적용되지 않는다(아래 [tool.ruff] 참고).
+[project.entry-points."flake8.extension"]
+YCF = "ycfg.flake8_plugin:Plugin"
 
 [tool.setuptools]
 packages = ["ycfg"]           # flat-layout 자동탐색이 demo/·tests/를 집지 않도록 명시
+
+# ── ruff 통합 ────────────────────────────────────────────────────────────────
+# ruff는 Python 플러그인 API가 없으므로 ycfg 룰을 직접 실행하지 못한다. 대신
+# ycfg-lint를 별도로 돌리고(pre-commit/CI), 아래로 ruff가 `# noqa: YCF001`을
+# "unused noqa"로 오인하지 않게 외부 코드로 등록한다.
+[tool.ruff.lint]
+external = ["YCF"]

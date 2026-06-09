@@ -96,7 +96,7 @@ for f in lint.lint_file("src/myapp/backend.py"):
 #   사용 조건 [all()]에서 보장되지 않음 (반례: all(not(unix)))
 ```
 
-진단 코드: **YCFG001**(모듈 내 참조), **YCFG002**(cross-module 임포트).
+진단 코드: **YCF001**(모듈 내 참조), **YCF002**(cross-module 임포트).
 
 **cross-module**: `from .backend import posix_api`처럼 임포트한 심볼이 대상 모듈에서
 cfg로 조건부 정의돼 있으면, 임포트 게이트 조건이 대상의 정의 조건을 함의하는지 검사해
@@ -108,6 +108,30 @@ cfg로 조건부 정의돼 있으면, 임포트 게이트 조건이 대상의 �
 경우는 보고하지 않는다. 한계: 제어흐름 도달성 미고려(early return으로만 안전한 코드는
 명시적 `else`/가드로 작성해야 통과), `import *` 및 `B.foo` 속성 접근은 정밀도 저하,
 3.14 지연 애너테이션이라 애너테이션 참조는 검사 안 함.
+
+### flake8 / ruff 통합
+
+**flake8**: 정식 플러그인으로 노출된다(entry point `flake8.extension`, 코드 접두사
+`YCF`). `pip install ycfg[flake8]` 후 그냥 `flake8`을 돌리면 `YCF001`/`YCF002`가 함께
+보고된다. feature 그룹 선언은 flake8 옵션으로 주입한다:
+
+```ini
+# setup.cfg / tox.ini
+[flake8]
+ycfg-setup = myapp.cfg_setup    # register_feature_group 등이 있는 모듈
+```
+
+**ruff**: ruff는 **Python 플러그인 API가 없다**(룰을 Rust로 재구현하는 설계). 따라서
+이 flake8 플러그인을 ruff에 그대로 꽂을 수 없다. ruff 사용자는 다음으로 통합한다:
+
+1. **독립 실행** `ycfg-lint`(ruff와 동일한 `path:line:col: CODE msg` 출력)를 CI/
+   pre-commit에서 ruff와 나란히 실행. 선언 주입은 `--setup` 또는 `YCFG_LINT_SETUP`.
+2. ruff가 `# noqa: YCF001`을 "unused noqa"로 오인하지 않도록 외부 코드 등록:
+   ```toml
+   [tool.ruff.lint]
+   external = ["YCF"]
+   ```
+3. pre-commit 사용 시 이 저장소의 `ycfg-lint` 훅(`.pre-commit-hooks.yaml`)을 추가.
 
 같은 소스가 훅/코덱이 없으면 런타임(A/B)으로 degrade하고, `install()` 또는
 `# coding: ycfg`로 컴파일 이전 스트리핑(C)으로 승격된다.

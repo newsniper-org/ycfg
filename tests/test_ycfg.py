@@ -440,7 +440,7 @@ class TestCrossModule(unittest.TestCase):
         })
         findings = ycfg.lint.lint_file(os.path.join(d, "app", "consumer.py"))
         self.assertEqual([(f.name, f.kind) for f in findings], [("posix_api", "import")])
-        self.assertEqual(findings[0].code, "YCFG002")
+        self.assertEqual(findings[0].code, "YCF002")
 
     def test_guarded_import_ok(self):
         d = self._pkg({
@@ -468,6 +468,30 @@ class TestCrossModule(unittest.TestCase):
         })
         findings = ycfg.lint.lint_file(os.path.join(d, "app", "consumer.py"))
         self.assertEqual(findings, [])
+
+
+class TestFlake8Plugin(unittest.TestCase):
+    """flake8 플러그인은 flake8 없이도 단위 테스트 가능(클래스만 사용)."""
+
+    def test_run_yields_coded_diagnostics(self):
+        import ast
+
+        from ycfg.flake8_plugin import Plugin
+
+        src = textwrap.dedent("""
+            from ycfg import cfg
+            @cfg('unix')
+            def helper(): ...
+            def use():
+                return helper()
+        """)
+        tree = ast.parse(src)
+        results = list(Plugin(tree, "<stdin>").run())  # stdin → intra-module만
+        self.assertEqual(len(results), 1)
+        line, col, msg, typ = results[0]
+        self.assertTrue(msg.startswith("YCF001 "), msg)
+        self.assertIs(typ, Plugin)
+        self.assertIsInstance(line, int)
 
 
 if __name__ == "__main__":

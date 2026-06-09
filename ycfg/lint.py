@@ -344,6 +344,20 @@ def _default_roots(paths) -> list:
     return list(roots)
 
 
+def load_setup(modules) -> None:
+    """feature/그룹 선언이 담긴 모듈들을 import(부작용으로 등록). 멱등(캐시됨)."""
+    import importlib
+
+    for m in modules:
+        if m:
+            importlib.import_module(m)
+
+
+def _env_setup() -> list:
+    raw = os.environ.get("YCFG_LINT_SETUP", "")
+    return [x.strip() for x in raw.replace(",", " ").split() if x.strip()]
+
+
 def _resolve(current_file: str, module, level: int, roots) -> str | None:
     """`from <module> import …`의 대상 .py 파일 경로(없으면 None)."""
     if level and level > 0:  # 상대 import
@@ -383,7 +397,8 @@ class Finding:
 
     @property
     def code(self) -> str:
-        return "YCFG001" if self.kind == "use" else "YCFG002"
+        # flake8 접두사 규칙(^[A-Z]{1,3}[0-9]{0,3}$)에 맞춰 'YCF' 사용.
+        return "YCF001" if self.kind == "use" else "YCF002"
 
     def message(self) -> str:
         if self.kind == "import":
@@ -628,7 +643,6 @@ def check_paths(paths, *, roots=None, stream=sys.stdout) -> int:
 
 def _main(argv=None) -> int:
     import argparse
-    import importlib
 
     ap = argparse.ArgumentParser(prog="python -m ycfg.lint",
                                  description="cfg로 잘려나갈 수 있는 참조를 검출")
@@ -636,14 +650,17 @@ def _main(argv=None) -> int:
     ap.add_argument(
         "-s", "--setup", action="append", default=[], metavar="MODULE",
         help="검사 전에 import할 모듈(여기서 register_feature_group 등으로 "
-             "feature 선언을 등록하면 그룹 배타가 정밀 반영됨). 반복 가능.",
+             "feature 선언을 등록하면 그룹 배타가 정밀 반영됨). 반복 가능. "
+             "환경변수 YCFG_LINT_SETUP로도 지정 가능.",
     )
     ns = ap.parse_args(argv)
-    for mod in ns.setup:
-        importlib.import_module(mod)  # 부작용으로 feature/그룹 선언 등록
+    load_setup(ns.setup + _env_setup())  # 부작용으로 feature/그룹 선언 등록
     n = check_paths(ns.paths)
     print(f"\n{n}건 발견" if n else "\n문제 없음")
     return 1 if n else 0
+
+
+main = _main  # console_scripts 진입점(ycfg-lint)
 
 
 if __name__ == "__main__":

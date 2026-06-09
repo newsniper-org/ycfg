@@ -1,0 +1,16 @@
+# ycfg를 pre-commit 저장소로 쓸 수 있게 하는 훅 정의.
+# ruff와 함께 .pre-commit-config.yaml에 추가해 ruff가 못 하는 cfg 검사를 보완한다:
+#
+#   - repo: https://github.com/<you>/ycfg
+#     rev: v0.1.0
+#     hooks:
+#       - id: ycfg-lint
+#         args: ["--setup", "myapp.cfg_setup"]   # feature 그룹 선언 주입(선택)
+#
+- id: ycfg-lint
+  name: ycfg cfg-aware lint
+  description: cfg로 잘려나갈 수 있는 심볼 참조/임포트를 검출
+  entry: ycfg-lint
+  language: python
+  types: [python]
+  require_serial: true
