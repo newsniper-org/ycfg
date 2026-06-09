@@ -27,8 +27,10 @@ dev = []                      # 테스트는 stdlib unittest만 → 추가 의�
 
 # 독립 실행 CLI — ruff 사용자/pre-commit/CI용. 출력은 ruff와 동일한
 # `path:line:col: CODE message` 형식이라 에디터/도구와 호환된다.
+# ycfg-lsp: 최소 LSP 서버(stdio) — 에디터 인라인 진단.
 [project.scripts]
 ycfg-lint = "ycfg.lint:main"
+ycfg-lsp = "ycfg.lsp:main"
 
 # flake8 플러그인(코드 접두사 YCF; flake8 규칙상 대문자 1–3자여야 함).
 # ruff에는 적용되지 않는다(아래 [tool.ruff] 참고).

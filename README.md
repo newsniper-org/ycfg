@@ -135,6 +135,27 @@ ycfg-setup = myapp.cfg_setup    # register_feature_group 등이 있는 모듈
    ```
 3. pre-commit 사용 시 이 저장소의 `ycfg-lint` 훅(`.pre-commit-hooks.yaml`)을 추가.
 
+### LSP (에디터 인라인 진단)
+
+`ycfg-lsp`는 stdio JSON-RPC 기반 최소 LSP 서버다(stdlib만, 외부 의존성 0).
+`initialize`/`didOpen`/`didChange`/`didSave`/`didClose`를 처리하고
+`textDocument/publishDiagnostics`로 YCF001/YCF002(경고)·YCF999(구문오류)를 보낸다.
+에디터가 저장/타이핑 시 인라인으로 표시한다.
+
+```lua
+-- Neovim 예
+vim.lsp.start({
+  name = "ycfg",
+  cmd = { "ycfg-lsp" },
+  root_dir = vim.fn.getcwd(),
+  init_options = { setup = { "myapp.cfg_setup" } },  -- feature 그룹 선언 주입(선택)
+})
+```
+
+feature 그룹 선언은 `initializationOptions.setup`(모듈 이름 배열) 또는 환경변수
+`YCFG_LINT_SETUP`로 주입한다. 좌표는 ASCII 식별자 기준이다(비-ASCII 줄에서는
+utf-16 환산이 어긋날 수 있음).
+
 같은 소스가 훅/코덱이 없으면 런타임(A/B)으로 degrade하고, `install()` 또는
 `# coding: ycfg`로 컴파일 이전 스트리핑(C)으로 승격된다.
 

@@ -34,8 +34,8 @@ __all__ = [
     "install", "uninstall",
     # 소스 코덱 (Tier C, 대안 메커니즘)
     "codec",
-    # cfg-aware 린터 (잘린 심볼 참조 정적 검출)
-    "lint",
+    # cfg-aware 린터 (잘린 심볼 참조 정적 검출) + LSP 서버
+    "lint", "lsp",
     # feature(=extra) 선언/해석
     "register_feature", "register_feature_group", "default_features",
     "enable", "disable", "declared", "load_features_from_distribution",
@@ -50,11 +50,12 @@ def active_cfgs() -> dict:
 
 
 def __getattr__(name):
-    # `ycfg.lint`는 지연 import — `python -m ycfg.lint` 시 RuntimeWarning 방지.
-    if name == "lint":
+    # `ycfg.lint`/`ycfg.lsp`는 지연 import — `python -m ycfg.lint` 등의
+    # RuntimeWarning 방지.
+    if name in ("lint", "lsp"):
         import importlib
 
-        mod = importlib.import_module("ycfg.lint")
-        globals()["lint"] = mod
+        mod = importlib.import_module(f"ycfg.{name}")
+        globals()[name] = mod
         return mod
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")

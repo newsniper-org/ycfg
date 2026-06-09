@@ -534,5 +534,90 @@ class TestFlake8Plugin(unittest.TestCase):
         self.assertIsInstance(line, int)
 
 
+class TestLSP(unittest.TestCase):
+    """최소 LSP 서버: stdio JSON-RPC로 publishDiagnostics."""
+
+    def _frame(self, obj):
+        import json
+
+        data = json.dumps(obj).encode("utf-8")
+        return b"Content-Length: %d\r\n\r\n" % len(data) + data
+
+    def _drive(self, *messages):
+        import io
+
+        from ycfg import lsp
+
+        inp = io.BytesIO(b"".join(self._frame(m) for m in messages))
+        out = io.BytesIO()
+        lsp._Server(inp, out).serve()
+        return out.getvalue().decode("utf-8")
+
+    def _diag_notes(self, raw):
+        # 출력 바이트에서 publishDiagnostics 통지의 params만 모아 반환
+        import json
+
+        notes = []
+        i = 0
+        while True:
+            h = raw.find("Content-Length:", i)
+            if h < 0:
+                break
+            start = raw.find("\r\n\r\n", h) + 4
+            length = int(raw[h + len("Content-Length:"):raw.find("\r\n", h)].strip())
+            body = raw[start:start + length]
+            i = start + length
+            msg = json.loads(body)
+            if msg.get("method") == "textDocument/publishDiagnostics":
+                notes.append(msg["params"])
+        return notes
+
+    def test_publish_diagnostics_on_open(self):
+        src = (
+            "from ycfg import cfg\n"
+            "@cfg('unix')\n"
+            "def helper(): ...\n"
+            "def use():\n"
+            "    return helper()\n"
+        )
+        raw = self._drive(
+            {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}},
+            {"jsonrpc": "2.0", "method": "initialized", "params": {}},
+            {"jsonrpc": "2.0", "method": "textDocument/didOpen", "params": {
+                "textDocument": {"uri": "file:///x.py", "text": src}}},
+            {"jsonrpc": "2.0", "id": 2, "method": "shutdown", "params": {}},
+            {"jsonrpc": "2.0", "method": "exit", "params": {}},
+        )
+        self.assertIn('"capabilities"', raw)  # initialize 응답
+        notes = self._diag_notes(raw)
+        self.assertEqual(len(notes), 1)
+        diags = notes[0]["diagnostics"]
+        self.assertEqual(len(diags), 1)
+        d = diags[0]
+        self.assertEqual(d["code"], "YCF001")
+        self.assertEqual(d["source"], "ycfg")
+        self.assertEqual(d["range"]["start"]["line"], 4)  # 0-기반: 5번째 줄
+        self.assertEqual(d["severity"], 2)
+
+    def test_syntax_error_diagnostic(self):
+        raw = self._drive(
+            {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}},
+            {"jsonrpc": "2.0", "method": "textDocument/didOpen", "params": {
+                "textDocument": {"uri": "file:///bad.py", "text": "def (:\n"}}},
+        )
+        diags = self._diag_notes(raw)[0]["diagnostics"]
+        self.assertEqual(diags[0]["code"], "YCF999")
+        self.assertEqual(diags[0]["severity"], 1)
+
+    def test_didclose_clears(self):
+        raw = self._drive(
+            {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}},
+            {"jsonrpc": "2.0", "method": "textDocument/didClose", "params": {
+                "textDocument": {"uri": "file:///x.py"}}},
+        )
+        notes = self._diag_notes(raw)
+        self.assertEqual(notes[-1], {"uri": "file:///x.py", "diagnostics": []})
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
