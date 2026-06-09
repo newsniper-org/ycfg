@@ -98,16 +98,18 @@ for f in lint.lint_file("src/myapp/backend.py"):
 
 진단 코드: **YCF001**(모듈 내 참조), **YCF002**(cross-module 임포트).
 
-**cross-module**: `from .backend import posix_api`처럼 임포트한 심볼이 대상 모듈에서
-cfg로 조건부 정의돼 있으면, 임포트 게이트 조건이 대상의 정의 조건을 함의하는지 검사해
-임포트가 깨질 수 있는 cfg를 찾는다(import는 실행하지 않고 디스크에서 파일을 해석).
-상대(`.backend`)·절대 import 모두 지원하며, 모듈별 정의 조건은 캐시한다.
+**cross-module**: import는 실행하지 않고 디스크에서 파일을 해석해 두 형태를 검사한다.
+모듈별 정의 조건은 캐시한다.
+- `from .backend import posix_api` — 임포트 게이트 조건이 대상의 정의 조건을 함의하는지
+  검사(상대·절대 모두).
+- `import backend` / `from . import backend` 후 **`backend.posix_api` 속성 접근** —
+  모듈 별칭을 대상 파일로 해석하고 접근 지점의 사용 조건을 `posix_api`의 정의 조건과 대조.
 
 정밀도: `target_os` 등 단일값 키와 feature 그룹의 상호 배타(+default면 정확히 하나)를
 반영해 거짓양성을 줄인다. 로컬 변수/파라미터가 가리는 경우, 같은 `@cfg`로 함께 잘리는
 경우는 보고하지 않는다. 한계: 제어흐름 도달성 미고려(early return으로만 안전한 코드는
-명시적 `else`/가드로 작성해야 통과), `import *` 및 `B.foo` 속성 접근은 정밀도 저하,
-3.14 지연 애너테이션이라 애너테이션 참조는 검사 안 함.
+명시적 `else`/가드로 작성해야 통과), `import *`는 정밀도 저하, 깊은 체인(`a.b.c`)은
+첫 단계만, 3.14 지연 애너테이션이라 애너테이션 참조는 검사 안 함.
 
 ### flake8 / ruff 통합
 

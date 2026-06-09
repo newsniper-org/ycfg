@@ -469,6 +469,46 @@ class TestCrossModule(unittest.TestCase):
         findings = ycfg.lint.lint_file(os.path.join(d, "app", "consumer.py"))
         self.assertEqual(findings, [])
 
+    def test_attr_access_unguarded_flagged(self):
+        d = self._pkg({
+            "backend.py": self.BACKEND,
+            "ac.py": """
+                from . import backend
+                def use(): return backend.posix_api()
+                def safe(): return backend.always_here()
+            """,
+        })
+        findings = ycfg.lint.lint_file(os.path.join(d, "app", "ac.py"))
+        self.assertEqual(
+            [(f.name, f.kind, f.code) for f in findings],
+            [("backend.posix_api", "attr", "YCF002")],
+        )
+
+    def test_attr_access_guarded_ok(self):
+        d = self._pkg({
+            "backend.py": self.BACKEND,
+            "ac.py": """
+                from ycfg import cfg
+                from . import backend
+                def use():
+                    if cfg('unix'):
+                        return backend.posix_api()
+                    return None
+            """,
+        })
+        self.assertEqual(ycfg.lint.lint_file(os.path.join(d, "app", "ac.py")), [])
+
+    def test_import_as_alias_attr_flagged(self):
+        d = self._pkg({
+            "backend.py": self.BACKEND,
+            "ac.py": """
+                import app.backend as be
+                def use(): return be.posix_api()
+            """,
+        })
+        findings = ycfg.lint.lint_file(os.path.join(d, "app", "ac.py"))
+        self.assertEqual([(f.name, f.kind) for f in findings], [("be.posix_api", "attr")])
+
 
 class TestFlake8Plugin(unittest.TestCase):
     """flake8 플러그인은 flake8 없이도 단위 테스트 가능(클래스만 사용)."""

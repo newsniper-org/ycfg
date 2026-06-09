@@ -234,7 +234,8 @@ class _DefCollector:
     def __init__(self):
         self.defs = defaultdict(list)
         self.has_star = False
-        self.from_imports = []  # (module, level, [(name, asname)], cond, lineno, col)
+        self.from_imports = []   # (module, level, [(name, asname)], cond, lineno, col)
+        self.plain_imports = []  # (dotted, asname, cond, lineno, col)
 
     def run(self, module):
         self._suite(module.body, _TRUE)
@@ -265,6 +266,9 @@ class _DefCollector:
         elif t is ast.Import:
             for a in s.names:
                 self.defs[a.asname or a.name.split(".")[0]].append(cond)
+                self.plain_imports.append(
+                    (a.name, a.asname, cond, s.lineno, s.col_offset)
+                )
         elif t is ast.ImportFrom:
             named = []
             for a in s.names:
@@ -382,6 +386,34 @@ def _resolve(current_file: str, module, level: int, roots) -> str | None:
     return None
 
 
+def _resolve_submodule(current_file, package, level, name, roots) -> str | None:
+    """`from <package> import <name>`에서 name이 서브모듈이면 그 파일 경로."""
+    if level and level > 0:
+        base = os.path.dirname(os.path.abspath(current_file))
+        for _ in range(level - 1):
+            base = os.path.dirname(base)
+        if package:
+            base = os.path.join(base, package.replace(".", os.sep))
+        bases = [base]
+    else:
+        if not package:
+            return None
+        bases = []
+        rel = package.replace(".", os.sep)
+        for root in roots:
+            d = os.path.join(root, rel)
+            if os.path.isdir(d):
+                bases.append(d)
+    for base in bases:
+        cand = os.path.join(base, name + ".py")
+        if os.path.isfile(cand):
+            return cand
+        pkg = os.path.join(base, name, "__init__.py")
+        if os.path.isfile(pkg):
+            return pkg
+    return None
+
+
 # ── 사용 조건 수집 + 검사 ───────────────────────────────────────────────────
 @dataclass
 class Finding:
@@ -392,7 +424,7 @@ class Finding:
     def_cond: str
     witness: str
     path: str
-    kind: str = "use"  # "use" | "import"
+    kind: str = "use"  # "use" | "import" | "attr"
     source_module: str | None = None
 
     @property
@@ -407,6 +439,12 @@ class Finding:
                 f"대상의 정의 조건 [{self.def_cond}]이(가) 임포트 조건 "
                 f"[{self.use_cond}]에서 보장되지 않음 (반례: {self.witness})"
             )
+        if self.kind == "attr":
+            return (
+                f"cfg-stripped 속성 접근 '{self.name}' ({self.source_module}) — "
+                f"대상의 정의 조건 [{self.def_cond}]이(가) 사용 조건 "
+                f"[{self.use_cond}]에서 보장되지 않음 (반례: {self.witness})"
+            )
         return (
             f"cfg-stripped 참조 '{self.name}' — 정의 조건 [{self.def_cond}]이(가) "
             f"사용 조건 [{self.use_cond}]에서 보장되지 않음 (반례: {self.witness})"
@@ -417,9 +455,10 @@ class Finding:
 
 
 class _UseCollector:
-    def __init__(self, def_conds, path):
+    def __init__(self, def_conds, path, module_aliases=None):
         self.def_conds = def_conds
         self.candidates = set(def_conds)
+        self.module_aliases = module_aliases or {}  # local -> (label, def_conds)
         self.path = path
         self.findings = []
         self.scopes = []  # (kind, locals, globals)
@@ -532,6 +571,21 @@ class _UseCollector:
                     self._visit(s, bcond)
             return
 
+        if t is ast.Attribute:
+            v = node.value
+            if (
+                isinstance(node.ctx, ast.Load)
+                and isinstance(v, ast.Name)
+                and isinstance(v.ctx, ast.Load)
+                and v.id in self.module_aliases
+                and not self._shadowed(v.id)
+            ):
+                label, defs = self.module_aliases[v.id]
+                self._emit(cond, defs.get(node.attr), f"{v.id}.{node.attr}",
+                           node, kind="attr", source=label)
+            self._visit(node.value, cond)  # Name(B) 자체도 처리
+            return
+
         if t is ast.Name:
             if isinstance(node.ctx, ast.Load):
                 self._check(node, cond)
@@ -540,23 +594,32 @@ class _UseCollector:
         for child in ast.iter_child_nodes(node):
             self._visit(child, cond)
 
-    def _check(self, node, cond):
-        name = node.id
-        if name not in self.candidates:
-            return
+    def _shadowed(self, name) -> bool:
         for depth, (kind, locs, glbs) in enumerate(reversed(self.scopes)):
             if kind == "class" and depth != 0:
                 continue  # 클래스 스코프는 중첩 함수에서 보이지 않음
             if name in glbs:
-                break  # global 선언 → 모듈 심볼 참조로 확정
+                return False  # global 선언 → 모듈 심볼 참조로 확정
             if name in locs:
-                return  # 로컬이 가림 → 모듈 심볼 아님
-        kind, wit = _find_witness(cond, self.def_conds[name])
-        if kind == "witness":
+                return True  # 로컬이 가림 → 모듈 심볼 아님
+        return False
+
+    def _emit(self, use_cond, def_cond, name, node, *, kind, source=None):
+        if def_cond is None:
+            return
+        verdict, wit = _find_witness(use_cond, def_cond)
+        if verdict == "witness":
             self.findings.append(Finding(
-                name, node.lineno, node.col_offset,
-                str(cond), str(self.def_conds[name]), _render_witness(wit), self.path,
+                name, node.lineno, node.col_offset, str(use_cond),
+                str(def_cond), _render_witness(wit), self.path,
+                kind=kind, source_module=source,
             ))
+
+    def _check(self, node, cond):
+        name = node.id
+        if name not in self.candidates or self._shadowed(name):
+            return
+        self._emit(cond, self.def_conds[name], name, node, kind="use")
 
 
 # ── cross-module 오케스트레이션 ─────────────────────────────────────────────
@@ -588,10 +651,30 @@ class _Analyzer:
     def lint_tree(self, tree, path):
         dc = _DefCollector()
         raw = dc.run(tree)
-        findings = _UseCollector(_def_conditions(raw), path).run(tree)
+        aliases = self._module_aliases(dc, path)
+        findings = _UseCollector(_def_conditions(raw), path, aliases).run(tree)
         findings.extend(self._import_findings(dc, path))
         findings.sort(key=lambda f: (f.lineno, f.col))
         return findings
+
+    def _module_aliases(self, dc, path):
+        """`import B` / `from . import B` 로 들어온 모듈 별칭 → (label, def_conds)."""
+        aliases = {}
+        for dotted, asname, _cond, _ln, _col in dc.plain_imports:
+            if asname:
+                local, modref = asname, dotted
+            else:
+                local = modref = dotted.split(".")[0]
+            f = _resolve(path, modref, 0, self.roots)
+            if f:
+                aliases[local] = (modref, self._full_defs(f))
+        for module, level, names, _cond, _ln, _col in dc.from_imports:
+            for name, asname in names:
+                subf = _resolve_submodule(path, module, level, name, self.roots)
+                if subf:
+                    label = ("." * level) + (module + "." if module else "") + name
+                    aliases[asname or name] = (label, self._full_defs(subf))
+        return aliases
 
     def _import_findings(self, dc, path):
         out = []
