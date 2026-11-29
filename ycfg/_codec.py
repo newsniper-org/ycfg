@@ -26,7 +26,9 @@ _utf8 = codecs.lookup("utf-8")
 
 def _transform_source(source: str) -> str:
     tree = strip_tree(ast.parse(source), _state.active())
-    return ast.unparse(tree)
+    # 끝 개행 필수: 없으면 compile(bytes) 경로(= 파일 import)의 토크나이저가
+    # 마지막 줄을 SyntaxError로 처리한다.
+    return ast.unparse(tree) + "\n"
 
 
 def _decode(data, errors: str = "strict"):
