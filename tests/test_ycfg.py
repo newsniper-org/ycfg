@@ -434,6 +434,23 @@ class TestCodec(unittest.TestCase):
         self.assertEqual(frame.lineno, 17)  # 원문의 `raise ValueError(x)` 줄
         self.assertEqual(frame.line.strip(), "raise ValueError(x)")
 
+    def test_codec_all_false_match_removed_like_hook(self):
+        # 모든 암이 cfg-거짓이면 훅처럼 match 문째 사라져 subject도 평가되지 않는다.
+        from ycfg import codec
+
+        codec.register()
+        raw = (
+            "# coding: ycfg\n"
+            "from ycfg import cfg\n"
+            "match undefined_fn():\n"
+            "    case 1 if cfg('all(unix, windows)'):\n"
+            "        X = 1\n"
+            "Y = 2\n"
+        ).encode("utf-8")
+        ns = {}
+        exec(compile(raw, "<codec>", "exec"), ns)
+        self.assertEqual(ns["Y"], 2)
+
     def test_codec_stream_readlines_terminates(self):
         # TextIOWrapper는 EOF에서 decode(b"", final=True)를 반복 호출한다 —
         # 빈 입력에 "\n"을 내면 readlines()/linecache가 무한 루프에 빠진다.
@@ -658,6 +675,30 @@ class TestLintGuardsAndFlow(unittest.TestCase):
         for name, body in bugs.items():
             with self.subTest(name):
                 self.assertEqual(self._names(body), ["helper"])
+
+    def test_foreign_enabled_method_is_not_a_gate(self):
+        # `flags.enabled("beta")`는 ycfg와 무관 → 그 아래 정의는 무조건으로 본다.
+        src = textwrap.dedent("""
+            import flags
+            if flags.enabled("beta"):
+                def f(): ...
+            def use(): return f()
+        """)
+        self.assertEqual(ycfg.lint.lint_source(src), [])
+        # ycfg.enabled는 게이트
+        src2 = src.replace("import flags", "import ycfg").replace("flags.enabled", "ycfg.enabled")
+        self.assertEqual([f.name for f in ycfg.lint.lint_source(src2)], ["f"])
+
+    def test_raise_inside_suppressing_with_is_not_an_exit(self):
+        body = """
+            import contextlib
+            def use():
+                if not cfg('unix'):
+                    with contextlib.suppress(Exception):
+                        raise RuntimeError
+                return helper()
+        """
+        self.assertEqual(self._names(body), ["helper"])
 
     def test_negated_gate_in_definition(self):
         # `if not cfg(...)` 안의 정의도 조건부로 본다(전엔 무조건 정의로 놓침).
@@ -904,6 +945,12 @@ class TestLintCLI(unittest.TestCase):
         # 명시적으로 끄면 억제하지 않는다.
         src = self.HEAD + "def a(): return helper()  # noqa\n"
         self.assertEqual(len(ycfg.lint.lint_source(src, noqa=False)), 1)
+
+    def test_form_feed_does_not_shift_lines(self):
+        # str.splitlines()는 \f에서도 나눠 noqa/열이 다른 줄에 붙었었다.
+        src = ("from ycfg import cfg\n\x0c\n@cfg('unix')\ndef helper(): ...\n"
+               "def a(): return helper()  # noqa\ndef b(): return helper()\n")
+        self.assertEqual([f.lineno for f in ycfg.lint.lint_source(src)], [6])
 
     def test_format_uses_one_based_char_column(self):
         src = self.HEAD + 'def b():\n    s = "한글"; return helper()\n'

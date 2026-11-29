@@ -252,6 +252,11 @@ class _TextStripper:
             ed.discard_suite(node.body)
 
     def _match(self, node):
+        preds = [_cfg_pred(c.guard) if c.guard is not None else None for c in node.cases]
+        if all(p is not None and not self.cfgs.eval(p) for p in preds):
+            # 훅처럼 모든 암이 사라지면 match 문 자체를 제거(subject도 평가하지 않음)
+            self.ed.replace(self.ed.start(node), self.ed.end(node), "pass")
+            return
         for case in node.cases:
             pred = _cfg_pred(case.guard) if case.guard is not None else None
             if pred is None:

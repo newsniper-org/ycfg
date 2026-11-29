@@ -90,6 +90,17 @@ def _or_all(preds):
 
 
 # ── 게이트 인식: if/삼항/단락평가의 테스트식 → (참일 때, 거짓일 때) 술어 ────────
+def _gate_callee(func, name) -> bool:
+    if name == "cfg":
+        return _is_named(func, "cfg")  # 훅과 같은 규칙(스트리핑 대상과 일치)
+    # `enabled`는 흔한 메서드 이름(`flags.enabled("beta")`)이라 bare 이름과
+    # `ycfg.enabled`만 받는다.
+    return (isinstance(func, ast.Name) and func.id == name) or (
+        isinstance(func, ast.Attribute) and func.attr == name
+        and isinstance(func.value, ast.Name) and func.value.id == "ycfg"
+    )
+
+
 def _gate_call(node, names=("cfg", "enabled")):
     """`cfg("…")` / `enabled("…")` 호출이면 Pred(파싱 실패·기타면 None).
 
@@ -98,7 +109,7 @@ def _gate_call(node, names=("cfg", "enabled")):
     """
     if (
         isinstance(node, ast.Call)
-        and any(_is_named(node.func, n) for n in names)
+        and any(_gate_callee(node.func, n) for n in names)
         and len(node.args) == 1
         and not node.keywords
         and isinstance(node.args[0], ast.Constant)
@@ -138,38 +149,42 @@ _TERMINATORS = (ast.Return, ast.Raise, ast.Continue, ast.Break)
 _TRY_TYPES = (ast.Try,) + ((ast.TryStar,) if hasattr(ast, "TryStar") else ())
 
 
-def _fallthrough_suite(stmts):
+def _fallthrough_suite(stmts, raise_exits=True):
     out = _TRUE
     for s in stmts:
-        out = _and(out, _fallthrough(s))
+        out = _and(out, _fallthrough(s, raise_exits))
         if out is _FALSE:
             break
     return out
 
 
-def _fallthrough(s):
+def _fallthrough(s, raise_exits=True):
     """문장 s를 지나 다음 형제 문장에 도달하는 cfg 조건(모르면 _TRUE).
 
     `if not cfg("unix"): return` 뒤의 문장은 unix에서만 실행된다 — 이를 사용
     조건에 반영해 early-return 가드를 인식한다. 정의 조건에는 쓰지 않는다
     (발견을 줄이는 방향으로만 작동하도록).
     """
+    if isinstance(s, ast.Raise) and not raise_exits:
+        return _TRUE  # 바깥 `with`(contextlib.suppress 등)가 예외를 삼킬 수 있음
     if isinstance(s, _TERMINATORS):
         return _FALSE
     if isinstance(s, ast.If):
         t, f = _branch_preds(s.test)
-        return _or(_and(t, _fallthrough_suite(s.body)),
-                   _and(f, _fallthrough_suite(s.orelse)))
+        return _or(_and(t, _fallthrough_suite(s.body, raise_exits)),
+                   _and(f, _fallthrough_suite(s.orelse, raise_exits)))
     if isinstance(s, ast.With):
         p = _cfg_pred_safe(s.items[0].context_expr) if len(s.items) == 1 else None
-        body = _fallthrough_suite(s.body)
-        return _or(_and(p, body), _neg(p)) if p is not None else body
+        if p is None:  # 일반 컨텍스트 매니저는 예외를 삼킬 수 있다
+            return _fallthrough_suite(s.body, raise_exits=False)
+        return _or(_and(p, _fallthrough_suite(s.body, raise_exits)), _neg(p))
     if isinstance(s, ast.AsyncWith):
-        return _fallthrough_suite(s.body)
+        return _fallthrough_suite(s.body, raise_exits=False)
     if isinstance(s, _TRY_TYPES):
-        normal = _and(_fallthrough_suite(s.body), _fallthrough_suite(s.orelse))
-        handled = _or_all(_fallthrough_suite(h.body) for h in s.handlers)
-        return _and(_or(normal, handled), _fallthrough_suite(s.finalbody))
+        normal = _and(_fallthrough_suite(s.body, raise_exits),
+                      _fallthrough_suite(s.orelse, raise_exits))
+        handled = _or_all(_fallthrough_suite(h.body, raise_exits) for h in s.handlers)
+        return _and(_or(normal, handled), _fallthrough_suite(s.finalbody, raise_exits))
     if isinstance(s, ast.Match):
         out = _FALSE
         exhaustive = False
@@ -179,7 +194,7 @@ def _fallthrough(s):
                 g, _ = _branch_preds(case.guard)
             elif _irrefutable(case.pattern):
                 exhaustive = True
-            out = _or(out, _and(g, _fallthrough_suite(case.body)))
+            out = _or(out, _and(g, _fallthrough_suite(case.body, raise_exits)))
         return out if exhaustive else _TRUE
     return _TRUE  # def/class/loop/단순문 등: 흘러 내려간다고 본다(보수적)
 
@@ -673,12 +688,24 @@ def _suppressed(finding) -> bool:
     return any(finding.code.startswith(c.upper()) for c in re.split(r"[,\s]+", codes) if c)
 
 
+_NL = re.compile(r"\r\n|\r|\n")
+
+
+def _split_lines(source: str) -> list:
+    """ast/LSP와 같은 줄 분할(\r\n, \r, \n만). str.splitlines()는 \f·\x85·
+    \u2028 등에서도 나눠 줄 번호가 어긋난다."""
+    lines = _NL.split(source)
+    if lines and lines[-1] == "" and source:
+        lines.pop()
+    return lines
+
+
 def _finalize(findings, source: str, *, noqa: bool = True):
     """원문 줄을 붙이고(`char_col`용) `# noqa`로 억제된 진단을 걸러낸다.
 
     flake8 플러그인 경로는 flake8이 noqa를 직접 처리하므로 이 함수를 거치지 않는다.
     """
-    lines = source.splitlines()
+    lines = _split_lines(source)
     out = []
     for f in findings:
         if 0 < f.lineno <= len(lines):

@@ -25,7 +25,9 @@ from urllib.parse import unquote, urlparse
 from urllib.request import pathname2url, url2pathname
 
 from ._predicate import All, Any, Not, parse
-from .lint import _Analyzer, _DefCollector, _default_roots, _env_setup, _finalize, load_setup
+from .lint import (
+    _Analyzer, _DefCollector, _default_roots, _env_setup, _finalize, _split_lines, load_setup,
+)
 
 SEVERITY_ERROR = 1
 SEVERITY_WARNING = 2
@@ -119,7 +121,7 @@ def _lint(source: str, path: str, roots):
 
 def diagnostics(source: str, path: str, roots=None) -> list:
     """소스에 대한 LSP Diagnostic dict 목록(파싱 실패 시 구문오류 1건)."""
-    lines = source.splitlines()
+    lines = _split_lines(source)
     try:
         _tree, findings = _lint(source, path, roots)
     except SyntaxError as exc:
@@ -183,7 +185,7 @@ def _string_inner_lines(text: str) -> set:
     ends = {getattr(tokenize, n) for n in ("FSTRING_END", "TSTRING_END") if hasattr(tokenize, n)}
     stack = []
     try:
-        for tok in tokenize.generate_tokens(io.StringIO(text).readline):
+        for tok in tokenize.generate_tokens(io.StringIO(text, newline=None).readline):
             if tok.type == tokenize.STRING and tok.end[0] > tok.start[0]:
                 out.update(range(tok.start[0], tok.end[0]))  # 1-기반 start+1..end → 0-기반
             elif tok.type in starts:
@@ -203,7 +205,7 @@ def _wrap_edit(text, stmt, cond):
     들여쓰기는 원문 그대로(탭 파일이면 탭 한 단계), 여러 줄 문자열의 연속 줄과
     빈 줄은 건드리지 않는다.
     """
-    lines = text.split("\n")
+    lines = _split_lines(text)
     a, b = stmt.lineno - 1, stmt.end_lineno - 1
     indent = _leading_ws(lines[a])
     unit = "\t" if "\t" in indent else "    "
@@ -219,7 +221,7 @@ def _decorator_edit(text, func, cond):
     """func 위에 `@cfg("cond")` 데코레이터를 추가하는 TextEdit."""
     first = func.decorator_list[0].lineno if func.decorator_list else func.lineno
     line0 = first - 1
-    indent = _leading_ws(text.split("\n")[line0])
+    indent = _leading_ws(_split_lines(text)[line0])
     return _edit(line0, 0, line0, 0, f'{indent}@cfg("{cond}")\n')
 
 
@@ -266,7 +268,7 @@ def _action(title, uri, edits, diag):
 
 def _actions_for(finding, tree, text, uri, lines=None):
     cond = _cond_str(finding.def_cond)
-    diag = to_diagnostic(finding, lines if lines is not None else text.splitlines())
+    diag = to_diagnostic(finding, lines if lines is not None else _split_lines(text))
     stmt, func = _enclosing(tree, finding.lineno)
     imp = _import_line(tree)
     actions = []
@@ -397,7 +399,7 @@ class _Server:
             tree, findings = _lint(text, path, roots)
         except SyntaxError:
             return []
-        lines = text.splitlines()
+        lines = _split_lines(text)
         lo = (rng.get("start") or {}).get("line", 0)
         hi = (rng.get("end") or {}).get("line", lo)
         actions = []
