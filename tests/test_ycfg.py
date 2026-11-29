@@ -1022,5 +1022,106 @@ class TestCodeActions(unittest.TestCase):
         self.assertEqual(ycfg.lint.lint_source(fixed, "x.py"), [], fixed)
 
 
+class TestLSPCoordinatesAndFixes(unittest.TestCase):
+    """UTF-16 좌표, noqa, quickfix의 cfg import 삽입·탭·여러 줄 문자열."""
+
+    HEAD = "from ycfg import cfg\n@cfg('unix')\ndef helper(): ...\n"
+
+    @staticmethod
+    def _apply_all(text, edits):
+        # LSP 규약: 모든 range는 원문 기준. 뒤쪽 편집부터 적용한다.
+        # (테스트 문서는 BMP 밖 문자가 편집 범위 줄에 없으므로 character=코드포인트)
+        lines = text.split("\n")
+
+        def offset(pos):
+            return sum(len(ln) + 1 for ln in lines[:pos["line"]]) + pos["character"]
+
+        for e in sorted(edits, key=lambda e: offset(e["range"]["start"]), reverse=True):
+            a, b = offset(e["range"]["start"]), offset(e["range"]["end"])
+            text = text[:a] + e["newText"] + text[b:]
+        return text
+
+    def _actions(self, src, line):
+        import ast
+
+        from ycfg import lsp
+
+        tree, findings = lsp._lint(src, "x.py", [])
+        out = []
+        for f in findings:
+            if f.lineno - 1 == line:
+                out.extend(lsp._actions_for(f, tree, src, "file:///x.py"))
+        return out
+
+    def test_utf16_range_after_astral_char(self):
+        from ycfg import lsp
+
+        src = self.HEAD + 'def u():\n    s = "😀한"; return helper()\n'
+        (d,) = lsp.diagnostics(src, "x.py", roots=[])
+        line = src.splitlines()[4]
+        start = len(line[: line.index("helper")].encode("utf-16-le")) // 2
+        self.assertEqual(d["range"]["start"], {"line": 4, "character": start})
+        self.assertEqual(d["range"]["end"], {"line": 4, "character": start + len("helper")})
+        self.assertEqual(start, line.index("helper") + 1)  # 이모지 = UTF-16 2단위
+
+    def test_syntax_error_column_utf16(self):
+        from ycfg import lsp
+
+        src = 'x = "😀" +$\n'
+        (d,) = lsp.diagnostics(src, "x.py", roots=[])
+        self.assertEqual(d["code"], "YCF999")
+        self.assertEqual(d["range"]["start"]["character"], src.index("$") + 1)
+
+    def test_noqa_suppresses_diagnostic(self):
+        from ycfg import lsp
+
+        src = self.HEAD + "def u(): return helper()  # noqa: YCF001\n"
+        self.assertEqual(lsp.diagnostics(src, "x.py", roots=[]), [])
+
+    def test_guard_inserts_cfg_import_when_missing(self):
+        src = (
+            '"""doc."""\n'
+            "from __future__ import annotations\n"
+            "from ycfg import cfg as _c\n"
+            "@_c('unix')\n"          # 별칭 cfg는 스트리핑 대상이 아님 — 의도적으로 cfg 미바인딩
+            "def helper(): ...\n"
+            "import ycfg\n"
+            "@ycfg.cfg('unix')\n"
+            "def helper2(): ...\n"
+            "def u():\n"
+            "    return helper2()\n"
+        )
+        actions = self._actions(src, 9)
+        guard = next(a for a in actions if "Guard with" in a["title"])
+        edits = guard["edit"]["changes"]["file:///x.py"]
+        self.assertEqual(len(edits), 2)
+        self.assertIn('if cfg("unix")', edits[0]["newText"])  # 주 편집이 첫 번째
+        fixed = self._apply_all(src, edits)
+        self.assertIn("from __future__ import annotations\nfrom ycfg import cfg\n", fixed)
+        self.assertEqual(ycfg.lint.lint_source(fixed, "x.py"), [], fixed)
+        compile(fixed, "x.py", "exec")
+
+    def test_guard_merges_import_at_same_position(self):
+        # 감쌀 문장이 삽입 지점(파일 첫 줄)과 같으면 한 편집으로 합친다.
+        src = "import os\n"
+        import ast
+
+        from ycfg import lsp
+
+        tree = ast.parse(src)
+        edits = lsp._with_import(lsp._wrap_edit(src, tree.body[0], "unix"), lsp._import_line(tree))
+        self.assertEqual(len(edits), 1)
+        self.assertEqual(self._apply_all(src, edits),
+                         'from ycfg import cfg\nif cfg("unix"):\n    import os\n')
+
+    def test_guard_keeps_tabs_and_multiline_strings(self):
+        src = (self.HEAD + "def u():\n\tx = helper('''a\nb\n''')\n\treturn x\n")
+        actions = self._actions(src, 4)
+        guard = next(a for a in actions if "Guard with" in a["title"])
+        fixed = self._apply_all(src, guard["edit"]["changes"]["file:///x.py"])
+        self.assertIn("\tif cfg(\"unix\"):\n\t\tx = helper('''a\nb\n''')\n", fixed)
+        compile(fixed, "x.py", "exec")
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

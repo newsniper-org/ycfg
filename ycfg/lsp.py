@@ -10,20 +10,22 @@ editor 연동(예):
 feature 그룹 선언은 환경변수 YCFG_LINT_SETUP 또는 initializationOptions.setup
 (모듈 이름 배열)로 주입한다.
 
-좌표: LSP는 0-기반 (line, character)를 쓴다. ast의 1-기반 lineno와 0-기반
-col_offset을 변환한다. character는 ASCII 식별자 기준(비-ASCII 줄에서는 utf-16
-환산이 어긋날 수 있음 — 한계).
+좌표: LSP는 0-기반 (line, character)를 쓰고 character는 기본 인코딩인 **UTF-16
+코드 단위**다. ast의 col_offset은 UTF-8 바이트, SyntaxError.offset은 1-기반
+코드포인트이므로 줄 텍스트를 보고 UTF-16으로 환산한다(한글·이모지 줄에서도 정확).
 """
 
 import ast
+import io
 import json
 import os
 import sys
+import tokenize
 from urllib.parse import unquote, urlparse
 from urllib.request import pathname2url, url2pathname
 
 from ._predicate import All, Any, Not, parse
-from .lint import _Analyzer, _default_roots, _env_setup, load_setup
+from .lint import _Analyzer, _DefCollector, _default_roots, _env_setup, _finalize, load_setup
 
 SEVERITY_ERROR = 1
 SEVERITY_WARNING = 2
@@ -40,14 +42,48 @@ def path_to_uri(path: str) -> str:
     return "file://" + pathname2url(os.path.abspath(path))
 
 
-def to_diagnostic(finding) -> dict:
+def _utf16_len(text: str) -> int:
+    return len(text.encode("utf-16-le")) // 2
+
+
+def _byte_col_to_utf16(line: str, byte_col: int) -> int:
+    """UTF-8 바이트 열(ast col_offset) → UTF-16 코드 단위 열(LSP character)."""
+    return _utf16_len(line.encode("utf-8")[:byte_col].decode("utf-8", "ignore"))
+
+
+def _char_col_to_utf16(line: str, char_col: int) -> int:
+    """코드포인트 열 → UTF-16 코드 단위 열."""
+    return _utf16_len(line[:char_col])
+
+
+def _line(lines, idx):
+    return lines[idx] if lines is not None and 0 <= idx < len(lines) else None
+
+
+def to_diagnostic(finding, lines=None) -> dict:
+    """Finding → LSP Diagnostic. lines(원문 줄 목록)가 있으면 UTF-16으로 환산."""
+    def get(i):
+        if lines is not None:
+            return _line(lines, i)
+        return finding.line_text if i == finding.lineno - 1 else None
+
     line = max(finding.lineno - 1, 0)
-    start = max(finding.col, 0)
-    end = start + max(len(finding.name), 1)
+    text = get(line)
+    start = _byte_col_to_utf16(text, finding.col) if text is not None else max(finding.col, 0)
+    end_line, end = line, None
+    if finding.end_lineno is not None and finding.end_col is not None:
+        end_line = finding.end_lineno - 1
+        etext = get(end_line)
+        if etext is not None:
+            end = _byte_col_to_utf16(etext, finding.end_col)
+        elif end_line == line:
+            end = start + (finding.end_col - finding.col)
+    if end is None:
+        end_line, end = line, start + max(_utf16_len(finding.name), 1)
     return {
         "range": {
             "start": {"line": line, "character": start},
-            "end": {"line": line, "character": end},
+            "end": {"line": end_line, "character": end},
         },
         "severity": SEVERITY_WARNING,
         "code": finding.code,
@@ -56,9 +92,12 @@ def to_diagnostic(finding) -> dict:
     }
 
 
-def _syntax_diagnostic(exc: SyntaxError) -> dict:
+def _syntax_diagnostic(exc: SyntaxError, lines=None) -> dict:
     line = max((exc.lineno or 1) - 1, 0)
-    char = max((exc.offset or 1) - 1, 0)
+    char = max((exc.offset or 1) - 1, 0)  # str 입력이면 1-기반 코드포인트
+    text = _line(lines, line)
+    if text is not None:
+        char = _char_col_to_utf16(text, char)
     return {
         "range": {
             "start": {"line": line, "character": char},
@@ -71,14 +110,21 @@ def _syntax_diagnostic(exc: SyntaxError) -> dict:
     }
 
 
+def _lint(source: str, path: str, roots):
+    """(tree, noqa 적용된 findings). 구문오류면 SyntaxError를 그대로 던진다."""
+    tree = ast.parse(source, path)
+    analyzer = _Analyzer(roots if roots is not None else _default_roots([path]))
+    return tree, _finalize(analyzer.lint_tree(tree, path), source)
+
+
 def diagnostics(source: str, path: str, roots=None) -> list:
     """소스에 대한 LSP Diagnostic dict 목록(파싱 실패 시 구문오류 1건)."""
+    lines = source.splitlines()
     try:
-        tree = ast.parse(source, path)
+        _tree, findings = _lint(source, path, roots)
     except SyntaxError as exc:
-        return [_syntax_diagnostic(exc)]
-    analyzer = _Analyzer(roots if roots is not None else _default_roots([path]))
-    return [to_diagnostic(f) for f in analyzer.lint_tree(tree, path)]
+        return [_syntax_diagnostic(exc, lines)]
+    return [to_diagnostic(f, lines) for f in findings]
 
 
 def _simplify(p):
@@ -126,45 +172,112 @@ def _edit(sl, sc, el, ec, new_text):
     }
 
 
+def _leading_ws(line: str) -> str:
+    return line[: len(line) - len(line.lstrip(" \t"))]
+
+
+def _string_inner_lines(text: str) -> set:
+    """여러 줄 문자열 리터럴의 *연속* 줄(0-기반). 들여쓰면 문자열 값이 바뀐다."""
+    out = set()
+    starts = {getattr(tokenize, n) for n in ("FSTRING_START", "TSTRING_START") if hasattr(tokenize, n)}
+    ends = {getattr(tokenize, n) for n in ("FSTRING_END", "TSTRING_END") if hasattr(tokenize, n)}
+    stack = []
+    try:
+        for tok in tokenize.generate_tokens(io.StringIO(text).readline):
+            if tok.type == tokenize.STRING and tok.end[0] > tok.start[0]:
+                out.update(range(tok.start[0], tok.end[0]))  # 1-기반 start+1..end → 0-기반
+            elif tok.type in starts:
+                stack.append(tok.start[0])
+            elif tok.type in ends and stack:
+                first = stack.pop()
+                if tok.end[0] > first:
+                    out.update(range(first, tok.end[0]))
+    except (tokenize.TokenError, SyntaxError):
+        pass
+    return out
+
+
 def _wrap_edit(text, stmt, cond):
-    """stmt를 `if cfg("cond"):` 블록으로 감싸는 TextEdit."""
+    """stmt를 `if cfg("cond"):` 블록으로 감싸는 TextEdit.
+
+    들여쓰기는 원문 그대로(탭 파일이면 탭 한 단계), 여러 줄 문자열의 연속 줄과
+    빈 줄은 건드리지 않는다.
+    """
     lines = text.split("\n")
     a, b = stmt.lineno - 1, stmt.end_lineno - 1
-    indent = " " * stmt.col_offset
+    indent = _leading_ws(lines[a])
+    unit = "\t" if "\t" in indent else "    "
+    inner = _string_inner_lines(text)
     new = [f'{indent}if cfg("{cond}"):']
-    new.extend("    " + ln for ln in lines[a:b + 1])
-    return _edit(a, 0, b, len(lines[b]), "\n".join(new))
+    for i in range(a, b + 1):
+        ln = lines[i]
+        new.append(ln if (i in inner or not ln.strip()) else unit + ln)
+    return _edit(a, 0, b, _utf16_len(lines[b]), "\n".join(new))
 
 
-def _decorator_edit(func, cond):
+def _decorator_edit(text, func, cond):
     """func 위에 `@cfg("cond")` 데코레이터를 추가하는 TextEdit."""
     first = func.decorator_list[0].lineno if func.decorator_list else func.lineno
     line0 = first - 1
-    indent = " " * func.col_offset
+    indent = _leading_ws(text.split("\n")[line0])
     return _edit(line0, 0, line0, 0, f'{indent}@cfg("{cond}")\n')
 
 
-def _action(title, uri, edit, diag):
+_CFG_IMPORT = "from ycfg import cfg\n"
+
+
+def _import_line(tree):
+    """`from ycfg import cfg`를 넣을 0-기반 줄(docstring·__future__ 다음). 필요 없으면 None."""
+    if "cfg" in _DefCollector().run(tree):
+        return None  # 이미 모듈 스코프에 cfg가 바인딩됨
+    line = 0
+    for i, s in enumerate(tree.body):
+        is_doc = (i == 0 and isinstance(s, ast.Expr) and isinstance(s.value, ast.Constant)
+                  and isinstance(s.value.value, str))
+        is_future = isinstance(s, ast.ImportFrom) and s.module == "__future__"
+        if not (is_doc or is_future):
+            break
+        line = s.end_lineno
+    return line
+
+
+def _with_import(edit, import_line):
+    """주 편집(+필요하면 cfg import 삽입). 주 편집은 항상 목록의 첫 번째다.
+
+    삽입 지점이 주 편집 시작과 같으면(겹침 방지) 한 편집으로 합친다.
+    """
+    if import_line is None:
+        return [edit]
+    start = edit["range"]["start"]
+    if start["line"] == import_line and start["character"] == 0:
+        merged = dict(edit, newText=_CFG_IMPORT + edit["newText"])
+        return [merged]
+    return [edit, _edit(import_line, 0, import_line, 0, _CFG_IMPORT)]
+
+
+def _action(title, uri, edits, diag):
     return {
         "title": title,
         "kind": "quickfix",
         "diagnostics": [diag],
-        "edit": {"changes": {uri: [edit]}},
+        "edit": {"changes": {uri: edits}},
     }
 
 
-def _actions_for(finding, tree, text, uri):
+def _actions_for(finding, tree, text, uri, lines=None):
     cond = _cond_str(finding.def_cond)
-    diag = to_diagnostic(finding)
+    diag = to_diagnostic(finding, lines if lines is not None else text.splitlines())
     stmt, func = _enclosing(tree, finding.lineno)
+    imp = _import_line(tree)
     actions = []
     if stmt is not None and not isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
         actions.append(_action(
-            f'Guard with `if cfg("{cond}")`', uri, _wrap_edit(text, stmt, cond), diag))
+            f'Guard with `if cfg("{cond}")`', uri,
+            _with_import(_wrap_edit(text, stmt, cond), imp), diag))
     if func is not None and finding.kind in ("use", "attr"):
         actions.append(_action(
             f'Add `@cfg("{cond}")` to `{func.name}`', uri,
-            _decorator_edit(func, cond), diag))
+            _with_import(_decorator_edit(text, func, cond), imp), diag))
     return actions
 
 
@@ -281,17 +394,17 @@ class _Server:
         text = self.docs[uri]
         roots = self.roots if self.roots is not None else _default_roots([path])
         try:
-            tree = ast.parse(text, path)
-            findings = _Analyzer(roots).lint_tree(tree, path)
+            tree, findings = _lint(text, path, roots)
         except SyntaxError:
             return []
+        lines = text.splitlines()
         lo = (rng.get("start") or {}).get("line", 0)
         hi = (rng.get("end") or {}).get("line", lo)
         actions = []
         for f in findings:
             if not (lo <= f.lineno - 1 <= hi):
                 continue
-            actions.extend(_actions_for(f, tree, text, uri))
+            actions.extend(_actions_for(f, tree, text, uri, lines))
         return actions
 
     @staticmethod
