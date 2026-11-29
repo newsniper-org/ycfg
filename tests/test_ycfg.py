@@ -438,6 +438,130 @@ class TestLint(unittest.TestCase):
         self.assertEqual(self._names(src), [])
 
 
+class TestLintGuardsAndFlow(unittest.TestCase):
+    """게이트 인식(not/and/or/enabled/삼항/단락)과 제어흐름(early return) 반영."""
+
+    HEAD = "from ycfg import cfg, enabled\n@cfg('unix')\ndef helper(): ...\n"
+
+    def _names(self, body):
+        return sorted(f.name for f in ycfg.lint.lint_source(self.HEAD + textwrap.dedent(body)))
+
+    def test_safe_patterns_not_flagged(self):
+        safe = {
+            "enabled": """
+                def use():
+                    if enabled('unix'):
+                        return helper()
+            """,
+            "not_early_return": """
+                def use():
+                    if not cfg('unix'):
+                        return None
+                    return helper()
+            """,
+            "early_raise": """
+                def use():
+                    if cfg('not(unix)'):
+                        raise RuntimeError
+                    return helper()
+            """,
+            "and_with_runtime": """
+                def use(x):
+                    if cfg('unix') and x:
+                        return helper()
+            """,
+            "ifexp": """
+                def use():
+                    return helper() if cfg('unix') else None
+            """,
+            "short_circuit": """
+                def use():
+                    return enabled('unix') and helper()
+            """,
+            "else_terminates": """
+                def use():
+                    if cfg('unix'):
+                        pass
+                    else:
+                        return None
+                    return helper()
+            """,
+            "loop_continue": """
+                def use(xs):
+                    for x in xs:
+                        if not cfg('unix'):
+                            continue
+                        helper()
+            """,
+            "try_else": """
+                def use():
+                    try:
+                        if not cfg('unix'):
+                            return None
+                    except OSError:
+                        return None
+                    else:
+                        return helper()
+            """,
+            "module_level_raise": """
+                if not cfg('unix'):
+                    raise ImportError('unix only')
+                X = helper()
+            """,
+        }
+        for name, body in safe.items():
+            with self.subTest(name):
+                self.assertEqual(self._names(body), [])
+
+    def test_real_bugs_still_flagged(self):
+        bugs = {
+            "or_with_runtime": """
+                def use(x):
+                    if cfg('unix') or x:
+                        return helper()
+            """,
+            "guard_without_terminator": """
+                def use():
+                    if not cfg('unix'):
+                        print('warn')
+                    return helper()
+            """,
+            "wrong_branch_terminates": """
+                def use():
+                    if cfg('unix'):
+                        return 1
+                    return helper()
+            """,
+            "handler_falls_through": """
+                def use():
+                    try:
+                        if not cfg('unix'):
+                            return None
+                    except OSError:
+                        pass
+                    return helper()
+            """,
+            "ifexp_wrong_side": """
+                def use():
+                    return None if cfg('unix') else helper()
+            """,
+        }
+        for name, body in bugs.items():
+            with self.subTest(name):
+                self.assertEqual(self._names(body), ["helper"])
+
+    def test_negated_gate_in_definition(self):
+        # `if not cfg(...)` 안의 정의도 조건부로 본다(전엔 무조건 정의로 놓침).
+        src = textwrap.dedent("""
+            from ycfg import cfg
+            if not cfg('unix'):
+                def win_helper(): ...
+            def use():
+                return win_helper()
+        """)
+        self.assertEqual(sorted(f.name for f in ycfg.lint.lint_source(src)), ["win_helper"])
+
+
 class TestCrossModule(unittest.TestCase):
     """cross-module: `from .backend import x` 를 대상 모듈 정의 조건과 대조."""
 

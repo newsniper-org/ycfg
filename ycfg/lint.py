@@ -28,8 +28,8 @@ from collections import defaultdict
 from dataclasses import dataclass
 
 from . import _features
-from ._hook import _cfg_pred
-from ._predicate import All, Any, Flag, KeyValue, Not
+from ._hook import _irrefutable, _is_named
+from ._predicate import All, Any, Flag, KeyValue, Not, parse
 
 _TRUE = All(())
 _FALSE = Any(())
@@ -44,7 +44,142 @@ def _and(a, b):
         return b
     if b is _TRUE:
         return a
+    if a is _FALSE or b is _FALSE:
+        return _FALSE
     return All((a, b))
+
+
+def _or(a, b):
+    if a is _TRUE or b is _TRUE:
+        return _TRUE
+    if a is _FALSE:
+        return b
+    if b is _FALSE:
+        return a
+    return Any((a, b))
+
+
+def _neg(p):
+    if p is _TRUE:
+        return _FALSE
+    if p is _FALSE:
+        return _TRUE
+    if isinstance(p, Not):
+        return p.pred
+    return Not(p)
+
+
+def _and_all(preds):
+    out = _TRUE
+    for p in preds:
+        out = _and(out, p)
+    return out
+
+
+def _or_all(preds):
+    out = _FALSE
+    for p in preds:
+        out = _or(out, p)
+    return out
+
+
+# ── 게이트 인식: if/삼항/단락평가의 테스트식 → (참일 때, 거짓일 때) 술어 ────────
+def _gate_call(node, names=("cfg", "enabled")):
+    """`cfg("…")` / `enabled("…")` 호출이면 Pred(파싱 실패·기타면 None).
+
+    `enabled()`는 스트리핑되지 않지만(Tier A, 양쪽 분기 컴파일) Python은 안 택한
+    가지를 실행하지 않으므로 NameError 관점에선 `if cfg`와 똑같은 가드다.
+    """
+    if (
+        isinstance(node, ast.Call)
+        and any(_is_named(node.func, n) for n in names)
+        and len(node.args) == 1
+        and not node.keywords
+        and isinstance(node.args[0], ast.Constant)
+        and isinstance(node.args[0].value, str)
+    ):
+        try:
+            return parse(node.args[0].value)
+        except SyntaxError:
+            return None
+    return None
+
+
+def _branch_preds(expr):
+    """테스트식이 참/거짓일 때 함의되는 cfg 술어 (T, F). 모르면 _TRUE(정보 없음).
+
+    `not`, `and`, `or` 조합과 런타임 조건이 섞인 식도 다룬다:
+    `cfg(a) and x`가 참이면 a는 참이지만, 거짓일 때는 a에 대해 아무것도 모른다.
+    """
+    p = _gate_call(expr)
+    if p is not None:
+        return p, _neg(p)
+    if isinstance(expr, ast.UnaryOp) and isinstance(expr.op, ast.Not):
+        t, f = _branch_preds(expr.operand)
+        return f, t
+    if isinstance(expr, ast.BoolOp):
+        pairs = [_branch_preds(v) for v in expr.values]
+        ts = [t for t, _ in pairs]
+        fs = [f for _, f in pairs]
+        if isinstance(expr.op, ast.And):
+            return _and_all(ts), _or_all(fs)
+        return _or_all(ts), _and_all(fs)
+    return _TRUE, _TRUE
+
+
+# ── 제어흐름: 문장 뒤로 실행이 "흘러 내려가는" cfg 조건 ─────────────────────────
+_TERMINATORS = (ast.Return, ast.Raise, ast.Continue, ast.Break)
+_TRY_TYPES = (ast.Try,) + ((ast.TryStar,) if hasattr(ast, "TryStar") else ())
+
+
+def _fallthrough_suite(stmts):
+    out = _TRUE
+    for s in stmts:
+        out = _and(out, _fallthrough(s))
+        if out is _FALSE:
+            break
+    return out
+
+
+def _fallthrough(s):
+    """문장 s를 지나 다음 형제 문장에 도달하는 cfg 조건(모르면 _TRUE).
+
+    `if not cfg("unix"): return` 뒤의 문장은 unix에서만 실행된다 — 이를 사용
+    조건에 반영해 early-return 가드를 인식한다. 정의 조건에는 쓰지 않는다
+    (발견을 줄이는 방향으로만 작동하도록).
+    """
+    if isinstance(s, _TERMINATORS):
+        return _FALSE
+    if isinstance(s, ast.If):
+        t, f = _branch_preds(s.test)
+        return _or(_and(t, _fallthrough_suite(s.body)),
+                   _and(f, _fallthrough_suite(s.orelse)))
+    if isinstance(s, ast.With):
+        p = _cfg_pred_safe(s.items[0].context_expr) if len(s.items) == 1 else None
+        body = _fallthrough_suite(s.body)
+        return _or(_and(p, body), _neg(p)) if p is not None else body
+    if isinstance(s, ast.AsyncWith):
+        return _fallthrough_suite(s.body)
+    if isinstance(s, _TRY_TYPES):
+        normal = _and(_fallthrough_suite(s.body), _fallthrough_suite(s.orelse))
+        handled = _or_all(_fallthrough_suite(h.body) for h in s.handlers)
+        return _and(_or(normal, handled), _fallthrough_suite(s.finalbody))
+    if isinstance(s, ast.Match):
+        out = _FALSE
+        exhaustive = False
+        for case in s.cases:
+            g = _TRUE
+            if case.guard is not None:
+                g, _ = _branch_preds(case.guard)
+            elif _irrefutable(case.pattern):
+                exhaustive = True
+            out = _or(out, _and(g, _fallthrough_suite(case.body)))
+        return out if exhaustive else _TRUE
+    return _TRUE  # def/class/loop/단순문 등: 흘러 내려간다고 본다(보수적)
+
+
+def _cfg_pred_safe(node):
+    return _gate_call(node, names=("cfg",))
 
 
 # ── SAT: atom 수집 / 평가 / 제약 ────────────────────────────────────────────
@@ -244,7 +379,7 @@ class _DefCollector:
     def _decorator_cfg(self, node):
         c = _TRUE
         for d in node.decorator_list:
-            p = _cfg_pred(d)
+            p = _cfg_pred_safe(d)
             if p is not None:
                 c = _and(c, p)
         return c
@@ -282,20 +417,18 @@ class _DefCollector:
                     (s.module, s.level or 0, named, cond, s.lineno, s.col_offset)
                 )
         elif t is ast.If:
-            p = _cfg_pred(s.test)
-            if p is not None:
-                self._suite(s.body, _and(cond, p))
-                self._suite(s.orelse, _and(cond, Not(p)))
-            else:
-                self._suite(s.body, cond)
-                self._suite(s.orelse, cond)
-        elif t in (ast.With, ast.AsyncWith):
-            p = _cfg_pred(s.items[0].context_expr) if len(s.items) == 1 else None
+            tp, fp = _branch_preds(s.test)  # `if not cfg(…)`/`enabled(…)`/and·or 포함
+            self._suite(s.body, _and(cond, tp))
+            self._suite(s.orelse, _and(cond, fp))
+        elif t is ast.With:
+            p = _cfg_pred_safe(s.items[0].context_expr) if len(s.items) == 1 else None
             self._suite(s.body, _and(cond, p) if p is not None else cond)
+        elif t is ast.AsyncWith:
+            self._suite(s.body, cond)
         elif t is ast.Match:
             for case in s.cases:
-                p = _cfg_pred(case.guard) if case.guard is not None else None
-                self._suite(case.body, _and(cond, p) if p is not None else cond)
+                g = _branch_preds(case.guard)[0] if case.guard is not None else _TRUE
+                self._suite(case.body, _and(cond, g))
         elif t in (ast.For, ast.AsyncFor):
             for n in _target_names(s.target):
                 self.defs[n].append(cond)
@@ -464,14 +597,25 @@ class _UseCollector:
         self.scopes = []  # (kind, locals, globals)
 
     def run(self, module):
-        for s in module.body:
-            self._visit(s, _TRUE)
+        self._suite(module.body, _TRUE)
         return self.findings
+
+    def _suite(self, stmts, cond):
+        """문장 리스트를 순서대로 방문하며 제어흐름으로 사용 조건을 좁힌다.
+
+        앞 문장이 어떤 cfg에서 return/raise/continue/break로 끝나면, 뒤 형제
+        문장은 그 cfg에서 실행되지 않는다(`if not cfg("unix"): return` 가드).
+        """
+        for s in stmts:
+            if cond is _FALSE:
+                return  # 어떤 cfg에서도 도달 불가 → 검사할 필요 없음
+            self._visit(s, cond)
+            cond = _and(cond, _fallthrough(s))
 
     def _decorator_cfg(self, node):
         c = _TRUE
         for d in node.decorator_list:
-            p = _cfg_pred(d)
+            p = _cfg_pred_safe(d)
             if p is not None:
                 c = _and(c, p)
         return c
@@ -493,8 +637,7 @@ class _UseCollector:
                 self._visit(d, body_cond)
             self._defaults(node.args, body_cond)
             self.scopes.append(("func", *_scope_of(node)))
-            for s in node.body:
-                self._visit(s, body_cond)
+            self._suite(node.body, body_cond)
             self.scopes.pop()
             return
 
@@ -514,8 +657,7 @@ class _UseCollector:
             for k in node.keywords:
                 self._visit(k.value, body_cond)
             self.scopes.append(("class", *_scope_of(node)))
-            for s in node.body:
-                self._visit(s, body_cond)
+            self._suite(node.body, body_cond)
             self.scopes.pop()
             return
 
@@ -540,13 +682,9 @@ class _UseCollector:
 
         if t is ast.If:
             self._visit(node.test, cond)
-            p = _cfg_pred(node.test)
-            tcond = _and(cond, p) if p is not None else cond
-            econd = _and(cond, Not(p)) if p is not None else cond
-            for s in node.body:
-                self._visit(s, tcond)
-            for s in node.orelse:
-                self._visit(s, econd)
+            tp, fp = _branch_preds(node.test)
+            self._suite(node.body, _and(cond, tp))
+            self._suite(node.orelse, _and(cond, fp))
             return
 
         if t in (ast.With, ast.AsyncWith):
@@ -554,21 +692,55 @@ class _UseCollector:
                 self._visit(it.context_expr, cond)
                 if it.optional_vars is not None:
                     self._visit(it.optional_vars, cond)
-            p = _cfg_pred(node.items[0].context_expr) if len(node.items) == 1 else None
-            bcond = _and(cond, p) if p is not None else cond
-            for s in node.body:
-                self._visit(s, bcond)
+            p = (_cfg_pred_safe(node.items[0].context_expr)
+                 if t is ast.With and len(node.items) == 1 else None)
+            self._suite(node.body, _and(cond, p) if p is not None else cond)
             return
 
         if t is ast.Match:
             self._visit(node.subject, cond)
             for case in node.cases:
-                p = _cfg_pred(case.guard) if case.guard is not None else None
-                if case.guard is not None and p is None:
-                    self._visit(case.guard, cond)
-                bcond = _and(cond, p) if p is not None else cond
-                for s in case.body:
-                    self._visit(s, bcond)
+                g = _TRUE
+                if case.guard is not None:
+                    if _cfg_pred_safe(case.guard) is None:
+                        self._visit(case.guard, cond)
+                    g = _branch_preds(case.guard)[0]
+                self._suite(case.body, _and(cond, g))
+            return
+
+        if t in (ast.For, ast.AsyncFor, ast.While):
+            if t is ast.While:
+                self._visit(node.test, cond)
+            else:
+                self._visit(node.target, cond)
+                self._visit(node.iter, cond)
+            self._suite(node.body, cond)
+            self._suite(node.orelse, cond)
+            return
+
+        if t in _TRY_TYPES:
+            self._suite(node.body, cond)
+            for h in node.handlers:
+                if h.type is not None:
+                    self._visit(h.type, cond)
+                self._suite(h.body, cond)
+            # else는 본문이 정상 종료했을 때만 실행된다.
+            self._suite(node.orelse, _and(cond, _fallthrough_suite(node.body)))
+            self._suite(node.finalbody, cond)
+            return
+
+        if t is ast.IfExp:  # `a if cfg("p") else b` — 안 택한 쪽은 평가되지 않음
+            self._visit(node.test, cond)
+            tp, fp = _branch_preds(node.test)
+            self._visit(node.body, _and(cond, tp))
+            self._visit(node.orelse, _and(cond, fp))
+            return
+
+        if t is ast.BoolOp:  # 단락 평가: `enabled("p") and f()`
+            for v in node.values:
+                self._visit(v, cond)
+                tp, fp = _branch_preds(v)
+                cond = _and(cond, tp if isinstance(node.op, ast.And) else fp)
             return
 
         if t is ast.Attribute:
