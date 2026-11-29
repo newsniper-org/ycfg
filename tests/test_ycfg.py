@@ -352,6 +352,115 @@ class TestCodec(unittest.TestCase):
         exec(compile(raw, "<codec>", "exec"), ns)  # compile(bytes)가 코덱 경유
         self.assertEqual(ns["W"], 9)
 
+    SRC_LINES = textwrap.dedent("""\
+        # coding: ycfg
+        import functools
+        from ycfg import cfg, cfg_attr
+        if cfg('all(unix, windows)'):
+            A = undefined
+        elif cfg('any(unix, windows)'):
+            A = 'yes'
+        else:
+            A = also_undefined
+        with cfg('all(unix, windows)'):
+            return 5
+        @cfg('all(unix, windows)')
+        def gone(): return undefined
+        @cfg('any(unix, windows)')
+        @cfg_attr('any(unix, windows)', functools.cache)
+        def boom(x):
+            raise ValueError(x)
+        def pick(v):
+            match v:
+                case _ if cfg('any(unix, windows)'):
+                    return 'first'
+                case _:
+                    return 'second'
+        """)
+
+    def test_codec_preserves_line_numbers(self):
+        import ast
+
+        from ycfg import codec
+
+        codec.register()
+        out = self.SRC_LINES.encode("utf-8").decode("ycfg")
+        src_lines, out_lines = self.SRC_LINES.splitlines(), out.splitlines()
+        self.assertEqual(len(out_lines), len(src_lines))
+        # 살아남은 코드 줄은 원문과 글자 그대로 같다(열까지 보존).
+        for i in (1, 2, 6, 15, 16, 17, 18, 20, 21, 22):
+            self.assertEqual(out_lines[i], src_lines[i], i + 1)
+        self.assertNotIn("undefined", out)
+        # 훅 결과의 모든 문장이 같은 (줄, 열)에 있다.
+        from ycfg._hook import strip_tree
+        from ycfg._state import active
+
+        def stmts(tree):
+            return {(type(n).__name__, n.lineno, n.col_offset) for n in ast.walk(tree)
+                    if isinstance(n, ast.stmt) and not isinstance(n, ast.Pass)}
+
+        hook = strip_tree(ast.parse(self.SRC_LINES), active())
+        self.assertLessEqual(stmts(hook), stmts(ast.parse(out)))
+
+    def test_codec_file_import_traceback_line(self):
+        import importlib
+        import shutil
+        import tempfile
+        import traceback
+
+        from ycfg import codec
+
+        codec.register()
+        d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, d, True)
+        with open(os.path.join(d, "ycfg_codec_lines_mod.py"), "w", encoding="utf-8") as f:
+            f.write(self.SRC_LINES)
+        sys.path.insert(0, d)
+        self.addCleanup(sys.path.remove, d)
+        self.addCleanup(sys.modules.pop, "ycfg_codec_lines_mod", None)
+        sys.dont_write_bytecode, old = True, sys.dont_write_bytecode
+        self.addCleanup(setattr, sys, "dont_write_bytecode", old)
+        m = importlib.import_module("ycfg_codec_lines_mod")
+        self.assertEqual(m.A, "yes")
+        self.assertFalse(hasattr(m, "gone"))
+        self.assertEqual(m.pick(0), "first")
+        self.assertTrue(hasattr(m.boom, "cache_info"))  # cfg_attr 참 → functools.cache
+        try:  # assertRaises는 traceback을 지우므로 직접 잡는다
+            m.boom(1)
+        except ValueError as exc:
+            frame = traceback.extract_tb(exc.__traceback__)[-1]
+        else:
+            self.fail("ValueError expected")
+        self.assertEqual(frame.lineno, 17)  # 원문의 `raise ValueError(x)` 줄
+        self.assertEqual(frame.line.strip(), "raise ValueError(x)")
+
+    def test_codec_stream_readlines_terminates(self):
+        # TextIOWrapper는 EOF에서 decode(b"", final=True)를 반복 호출한다 —
+        # 빈 입력에 "\n"을 내면 readlines()/linecache가 무한 루프에 빠진다.
+        import io
+
+        from ycfg import codec
+
+        codec.register()
+        self.assertEqual(b"".decode("ycfg"), "")
+        stream = io.TextIOWrapper(io.BytesIO(self.SRC_LINES.encode("utf-8")), encoding="ycfg")
+        self.assertEqual(len(stream.readlines()), len(self.SRC_LINES.splitlines()))
+
+    def test_codec_multi_attr_falls_back(self):
+        from ycfg import codec
+
+        codec.register()
+        src = (
+            "# coding: ycfg\n"
+            "import functools\n"
+            "from ycfg import cfg_attr\n"
+            "@cfg_attr('any(unix, windows)', functools.wraps(len), functools.cache)\n"
+            "def f(x): return x\n"
+        )
+        ns = {}
+        exec(compile(src.encode("utf-8"), "<codec>", "exec"), ns)  # unparse 폴백
+        self.assertTrue(hasattr(ns["f"], "cache_info"))
+
 
 class TestLint(unittest.TestCase):
     """cfg-aware 린터: 잘린 심볼 참조 정적 검출."""
