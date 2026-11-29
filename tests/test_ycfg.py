@@ -775,6 +775,57 @@ class TestStarImport(unittest.TestCase):
         self.assertEqual([f.name for f in findings], ["posix_api"])
 
 
+class TestLintCLI(unittest.TestCase):
+    """noqa 억제, ruff 호환 1-기반 문자 열, 디렉터리/구문오류 처리."""
+
+    HEAD = "from ycfg import cfg\n@cfg('unix')\ndef helper(): ...\n"
+
+    def test_noqa_variants(self):
+        cases = {
+            "def a(): return helper()  # noqa\n": [],
+            "def a(): return helper()  # noqa: YCF001\n": [],
+            "def a(): return helper()  # NOQA:YCF\n": [],          # 접두사
+            "def a(): return helper()  # noqa: E501,YCF001\n": [],
+            "def a(): return helper()  # noqa: YCF002\n": ["helper"],  # 다른 코드
+        }
+        for body, want in cases.items():
+            with self.subTest(body):
+                got = [f.name for f in ycfg.lint.lint_source(self.HEAD + body)]
+                self.assertEqual(got, want)
+        # 명시적으로 끄면 억제하지 않는다.
+        src = self.HEAD + "def a(): return helper()  # noqa\n"
+        self.assertEqual(len(ycfg.lint.lint_source(src, noqa=False)), 1)
+
+    def test_format_uses_one_based_char_column(self):
+        src = self.HEAD + 'def b():\n    s = "한글"; return helper()\n'
+        (f,) = ycfg.lint.lint_source(src, "m.py")
+        self.assertEqual(f.col, 25)        # ast: UTF-8 바이트 열(flake8/내부용)
+        self.assertEqual(f.char_col, 21)   # 0-기반 문자 열
+        self.assertTrue(f.format().startswith("m.py:5:22: YCF001 "), f.format())
+
+    def test_check_paths_directory_and_syntax_error(self):
+        import io
+        import shutil
+        import tempfile
+
+        d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, d, True)
+        os.makedirs(os.path.join(d, "pkg", "__pycache__"))
+        with open(os.path.join(d, "pkg", "m.py"), "w") as f:
+            f.write(self.HEAD + "def a(): return helper()\n")
+        with open(os.path.join(d, "pkg", "bad.py"), "w") as f:
+            f.write("def (:\n")
+        with open(os.path.join(d, "pkg", "__pycache__", "skip.py"), "w") as f:
+            f.write("def (:\n")
+        out = io.StringIO()
+        n = ycfg.lint.check_paths([d], stream=out)
+        lines = out.getvalue().splitlines()
+        self.assertEqual(n, 2, lines)
+        self.assertIn("YCF999 syntax error", lines[0])
+        self.assertTrue(lines[0].startswith(os.path.join(d, "pkg", "bad.py") + ":1:"))
+        self.assertIn("m.py:4:17: YCF001", lines[1])
+
+
 class TestFlake8Plugin(unittest.TestCase):
     """flake8 플러그인은 flake8 없이도 단위 테스트 가능(클래스만 사용)."""
 

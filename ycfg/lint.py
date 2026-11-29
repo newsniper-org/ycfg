@@ -23,9 +23,10 @@ import ast
 import builtins
 import itertools
 import os
+import re
 import sys
 from collections import defaultdict
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 from . import _features
 from ._hook import _irrefutable, _is_named
@@ -608,6 +609,13 @@ class Finding:
     source_module: str | None = None
     end_lineno: int | None = None  # 진단 범위 끝(ast 기준: 1-기반 줄, UTF-8 바이트 열)
     end_col: int | None = None
+    # 진단 줄의 원문(있으면 문자 단위 열 계산·noqa 판정에 쓴다).
+    line_text: str | None = field(default=None, repr=False, compare=False)
+
+    @property
+    def char_col(self) -> int:
+        """0-기반 **문자(code point)** 열. `col`은 ast 규약대로 UTF-8 바이트 열이다."""
+        return _byte_to_char(self.line_text, self.col)
 
     @property
     def code(self) -> str:
@@ -633,7 +641,47 @@ class Finding:
         )
 
     def format(self) -> str:
-        return f"{self.path}:{self.lineno}:{self.col}: {self.code} {self.message()}"
+        # ruff/flake8과 같은 1-기반 문자 열(에디터 errorformat 호환).
+        return f"{self.path}:{self.lineno}:{self.char_col + 1}: {self.code} {self.message()}"
+
+
+def _byte_to_char(line: str | None, col: int) -> int:
+    if line is None:
+        return col
+    return len(line.encode("utf-8")[:col].decode("utf-8", "ignore"))
+
+
+# flake8과 같은 문법: `# noqa`(전부) / `# noqa: YCF001,YCF002`(해당 코드·접두사만).
+_NOQA = re.compile(
+    r"#\s*noqa(?::[\s]?(?P<codes>[A-Z][A-Z0-9]*(?:[,\s]+[A-Z][A-Z0-9]*)*))?",
+    re.IGNORECASE,
+)
+
+
+def _suppressed(finding) -> bool:
+    m = _NOQA.search(finding.line_text or "")
+    if m is None:
+        return False
+    codes = m.group("codes")
+    if not codes:
+        return True
+    return any(finding.code.startswith(c.upper()) for c in re.split(r"[,\s]+", codes) if c)
+
+
+def _finalize(findings, source: str, *, noqa: bool = True):
+    """원문 줄을 붙이고(`char_col`용) `# noqa`로 억제된 진단을 걸러낸다.
+
+    flake8 플러그인 경로는 flake8이 noqa를 직접 처리하므로 이 함수를 거치지 않는다.
+    """
+    lines = source.splitlines()
+    out = []
+    for f in findings:
+        if 0 < f.lineno <= len(lines):
+            f.line_text = lines[f.lineno - 1]
+        if noqa and _suppressed(f):
+            continue
+        out.append(f)
+    return out
 
 
 class _UseCollector:
@@ -975,27 +1023,68 @@ class _Analyzer:
 
 
 # ── 공개 API ────────────────────────────────────────────────────────────────
-def lint_source(source: str, path: str = "<source>", *, roots=None):
+def lint_source(source: str, path: str = "<source>", *, roots=None, noqa=True):
     """소스 문자열을 린트. roots를 주면 cross-module import도 검사한다."""
     tree = ast.parse(source, path)
-    return _Analyzer(roots or []).lint_tree(tree, path)
+    return _finalize(_Analyzer(roots or []).lint_tree(tree, path), source, noqa=noqa)
 
 
-def lint_file(path: str, *, roots=None):
+def _read_source(path: str) -> str:
+    # 코딩 쿠키 무시 — `# coding: ycfg`여도 스트리핑 전 원본(utf-8)을 분석한다.
+    with open(path, encoding="utf-8") as f:
+        return f.read()
+
+
+def lint_file(path: str, *, roots=None, noqa=True):
     """파일을 린트(cross-module 포함). roots 미지정 시 패키지 루트를 추정."""
     analyzer = _Analyzer(roots or _default_roots([path]))
-    with open(path, encoding="utf-8") as f:  # 코딩 쿠키 무시 — 스트리핑 전 소스 분석
-        tree = ast.parse(f.read(), path)
-    return analyzer.lint_tree(tree, path)
+    source = _read_source(path)
+    return _finalize(analyzer.lint_tree(ast.parse(source, path), path), source, noqa=noqa)
+
+
+_SKIP_DIRS = {"__pycache__", "node_modules", "build", "dist", "venv", "site-packages"}
+
+
+def iter_python_files(paths):
+    """인자 경로들을 .py 파일로 펼친다(디렉터리는 재귀, 숨김/빌드 디렉터리 제외)."""
+    for p in paths:
+        if os.path.isdir(p):
+            for dirpath, dirnames, filenames in os.walk(p):
+                dirnames[:] = sorted(
+                    d for d in dirnames
+                    if not d.startswith(".") and d not in _SKIP_DIRS
+                    and not d.endswith(".egg-info")
+                )
+                for fn in sorted(filenames):
+                    if fn.endswith(".py"):
+                        yield os.path.join(dirpath, fn)
+        else:
+            yield p
 
 
 def check_paths(paths, *, roots=None, stream=sys.stdout) -> int:
-    analyzer = _Analyzer(roots or _default_roots(paths))
+    """경로(파일·디렉터리)를 검사해 진단을 출력하고 그 수를 돌려준다.
+
+    읽기/구문 오류는 traceback 대신 `YCF999` 진단 한 줄로 보고한다(파일 단위로
+    계속 진행).
+    """
+    files = list(iter_python_files(paths))
+    analyzer = _Analyzer(roots or _default_roots(files))
     total = 0
-    for p in paths:
-        with open(p, encoding="utf-8") as f:
-            tree = ast.parse(f.read(), p)
-        for finding in analyzer.lint_tree(tree, p):
+    for p in files:
+        try:
+            source = _read_source(p)
+            tree = ast.parse(source, p)
+        except SyntaxError as exc:
+            print(f"{p}:{exc.lineno or 1}:{exc.offset or 1}: YCF999 syntax error: {exc.msg}",
+                  file=stream)
+            total += 1
+            continue
+        except (OSError, UnicodeDecodeError, ValueError) as exc:
+            print(f"{p}:1:1: YCF999 cannot read: {exc}", file=stream)
+            total += 1
+            continue
+        for finding in _finalize(analyzer.lint_tree(tree, p), source):
             print(finding.format(), file=stream)
             total += 1
     return total
@@ -1006,7 +1095,7 @@ def _main(argv=None) -> int:
 
     ap = argparse.ArgumentParser(prog="python -m ycfg.lint",
                                  description="cfg로 잘려나갈 수 있는 참조를 검출")
-    ap.add_argument("paths", nargs="+", help="검사할 .py 파일들")
+    ap.add_argument("paths", nargs="+", help="검사할 .py 파일 또는 디렉터리")
     ap.add_argument(
         "-s", "--setup", action="append", default=[], metavar="MODULE",
         help="검사 전에 import할 모듈(여기서 register_feature_group 등으로 "
