@@ -85,31 +85,64 @@ Rust는 cfg로 제거된 항목을 가드 없이 참조하면 **컴파일 에러
 
 ```sh
 # feature 그룹을 쓰면 --setup으로 선언을 주입해야 배타 제약이 정밀 반영됨
-python -m ycfg.lint --setup myapp.cfg_setup  src/myapp/*.py
+python -m ycfg.lint --setup myapp.cfg_setup  src/myapp/      # 파일·디렉터리 모두 가능
 ```
 
 ```python
 from ycfg import lint
 for f in lint.lint_file("src/myapp/backend.py"):
     print(f.format())
-# backend.py:23:11: cfg-stripped 참조 '_posix_only' — 정의 조건 [any(unix)]이(가)
+# backend.py:23:12: YCF001 cfg-stripped 참조 '_posix_only' — 정의 조건 [any(unix)]이(가)
 #   사용 조건 [all()]에서 보장되지 않음 (반례: all(not(unix)))
 ```
 
-진단 코드: **YCF001**(모듈 내 참조), **YCF002**(cross-module 임포트).
+진단 코드: **YCF001**(모듈 내 참조, star로 들어온 이름 포함), **YCF002**(cross-module
+임포트/속성 접근), **YCF999**(읽기·구문 오류 — traceback 대신 한 줄로 보고).
+출력 열은 ruff/flake8과 같은 **1-기반 문자** 열이다(`Finding.col`은 ast 규약대로
+0-기반 UTF-8 바이트, `Finding.char_col`은 0-기반 문자).
 
-**cross-module**: import는 실행하지 않고 디스크에서 파일을 해석해 두 형태를 검사한다.
-모듈별 정의 조건은 캐시한다.
+**가드 인식**: 다음은 모두 가드로 인식한다(안 택한 쪽은 실행되지 않으므로).
+- `if cfg("…")` / `elif` / `case … if cfg("…")` / `with cfg("…")` / `@cfg("…")`
+- `if not cfg("unix")`, `if cfg("a") and x`(런타임 조건이 섞여도 참 가지는 `a`),
+  `if enabled("unix")`(Tier A — 스트리핑되진 않지만 런타임 가드),
+  삼항 `f() if cfg("unix") else None`, 단락평가 `enabled("unix") and f()`
+- **제어흐름**: 앞 가지가 `return`/`raise`/`continue`/`break`로 끝나면 뒤 문장의 사용
+  조건을 좁힌다.
+  ```python
+  def use():
+      if not cfg("unix"):
+          return None
+      return posix_only()      # OK — 여기는 unix에서만 도달
+  ```
+  `try/else`, `match`, `with cfg`도 반영한다. 흐름 분석은 *사용 조건*에만 쓰므로
+  발견을 줄이는 방향으로만 작동한다.
+
+**cross-module**: import는 실행하지 않고 디스크에서 파일을 해석한다. 모듈별 요약은 캐시한다.
 - `from .backend import posix_api` — 임포트 게이트 조건이 대상의 정의 조건을 함의하는지
-  검사(상대·절대 모두).
+  검사(상대·절대 모두). 진단 위치는 임포트된 이름 자리다.
 - `import backend` / `from . import backend` 후 **`backend.posix_api` 속성 접근** —
   모듈 별칭을 대상 파일로 해석하고 접근 지점의 사용 조건을 `posix_api`의 정의 조건과 대조.
+- **깊은 체인** `app.sub.backend.posix_api` — 패키지 서브모듈과 대상 모듈 안의
+  `from . import x` 재노출을 따라 단계별로 검사(`import app; app.backend.f()` 포함).
+- **`from m import *`** — 대상의 리터럴 `__all__`(없으면 `_`로 시작하지 않는 이름)을
+  `임포트 조건 ∧ 대상 정의 조건`으로 병합한다. star로만 들어온 이름도 검사되고,
+  star가 무조건 제공하는 이름은 로컬 `@cfg` 정의가 있어도 거짓양성이 나지 않는다.
+
+**억제**: `# noqa`(전부) / `# noqa: YCF001,YCF002`(코드·접두사)를 `ycfg-lint`·
+`lint_file`·`lint_source`·LSP가 존중한다(flake8 경로는 flake8이 직접 처리).
 
 정밀도: `target_os` 등 단일값 키와 feature 그룹의 상호 배타(+default면 정확히 하나)를
 반영해 거짓양성을 줄인다. 로컬 변수/파라미터가 가리는 경우, 같은 `@cfg`로 함께 잘리는
-경우는 보고하지 않는다. 한계: 제어흐름 도달성 미고려(early return으로만 안전한 코드는
-명시적 `else`/가드로 작성해야 통과), `import *`는 정밀도 저하, 깊은 체인(`a.b.c`)은
-첫 단계만, 3.14 지연 애너테이션이라 애너테이션 참조는 검사 안 함.
+경우는 보고하지 않는다.
+
+남은 한계:
+- 해석할 수 없는 `import *`(서드파티 등 roots 밖 모듈)는 무시되므로 그 star에서 올 수
+  있는 이름은 정밀도가 떨어진다. 동적 `__all__`(리터럴이 아님)은 공개 이름으로 근사한다.
+- 루프(`for`/`while`)는 흐름상 항상 빠져나온다고 보고, `sys.exit()` 같은 NoReturn
+  호출은 종료로 보지 않는다(보수적: 거짓음성이 아니라 거짓양성 쪽).
+- 애너테이션은 검사하지 않는다 — 3.14(PEP 649)에선 접근 전까지 평가되지 않으므로
+  잘린 이름을 애너테이션에 써도 import·호출은 실패하지 않는다. `typing.get_type_hints`
+  등으로 *값*을 평가할 때만 `NameError`가 난다.
 
 ### flake8 / ruff 통합
 
@@ -153,8 +186,9 @@ vim.lsp.start({
 ```
 
 feature 그룹 선언은 `initializationOptions.setup`(모듈 이름 배열) 또는 환경변수
-`YCFG_LINT_SETUP`로 주입한다. 좌표는 ASCII 식별자 기준이다(비-ASCII 줄에서는
-utf-16 환산이 어긋날 수 있음).
+`YCFG_LINT_SETUP`로 주입한다. 좌표는 LSP 기본 인코딩인 **UTF-16 코드 단위**로
+환산해 보낸다(ast의 UTF-8 바이트 열·SyntaxError의 코드포인트 열을 줄 텍스트로 변환 —
+한글·이모지 줄에서도 정확). 범위 끝은 노드의 실제 끝 위치다.
 
 **코드 액션(quickfix)**: 진단 위에서 다음 자동 수정을 제공한다(`codeActionProvider`).
 
@@ -164,7 +198,10 @@ utf-16 환산이 어긋날 수 있음).
   잘리게 한다.
 
 조건 문자열은 대상 심볼의 정의 조건을 단순화해 채운다(예: `any(unix)` → `unix`).
-적용하면 해당 cfg-stripped 진단이 사라진다.
+적용하면 해당 cfg-stripped 진단이 사라진다. 모듈에 `cfg`가 바인딩돼 있지 않으면
+`from ycfg import cfg`를 docstring·`__future__` 다음에 함께 삽입한다(훅 없이도
+`NameError`가 나지 않도록). 감싸기는 원래 들여쓰기(탭 포함)를 따르고, 여러 줄 문자열
+리터럴의 연속 줄은 들여쓰지 않는다(문자열 값이 바뀌지 않게).
 
 같은 소스가 훅/코덱이 없으면 런타임(A/B)으로 degrade하고, `install()` 또는
 `# coding: ycfg`로 컴파일 이전 스트리핑(C)으로 승격된다.
@@ -174,9 +211,17 @@ utf-16 환산이 어긋날 수 있음).
 | | import 훅 `install()` | 소스 코덱 `# coding: ycfg` |
 |---|---|---|
 | opt-in 단위 | 패키지 prefix | 파일(코딩 쿠키) |
-| 메커니즘 | `MetaPathFinder` + AST 직접 compile | `codecs.register` + `ast.unparse` 왕복 |
-| 줄 번호 | **보존**(트레이스백 정확) | 어긋남(unparse 때문) |
+| 메커니즘 | `MetaPathFinder` + AST 직접 compile | `codecs.register` + 원문 제자리 치환 |
+| 줄 번호 | **보존**(트레이스백 정확) | **보존**(줄·열·주석 유지)¹ |
+| .pyc 캐시 | 우회(항상 재스트리핑) | 표준 로더가 캐시 — cfg를 바꾸면 `__pycache__` 삭제 필요 |
 | 부트스트랩 | import 전에 `install()` | import 전에 코덱 등록(.pth/sitecustomize) |
+
+¹ 코덱은 훅과 같은 판정을 **줄 수를 바꾸지 않는 텍스트 치환**으로 적용한다:
+거짓 `@cfg` 정의 → `pass`+빈 줄, `with cfg(p):` → `if True:`/`if False:`, `if`·`elif`·
+case guard의 `cfg(…)` → `True`/`False`, 버리는 가지 → `pass`. 재들여쓰기를 하지
+않으므로 살아남은 코드는 원래 줄·열 그대로다. 한 줄에 펼 수 없는 경우(참인
+`cfg_attr`가 속성 2개 이상으로 펼쳐질 때)만 그 파일을 예전처럼 `ast.unparse`로
+처리한다(그 파일만 줄 번호가 어긋남).
 
 ## 사용 예
 
@@ -217,4 +262,5 @@ Python엔 Rust 같은 별도 cfg-stripping 단계가 없다. 모듈의 모든 �
 바이트코드로 컴파일된다. Tier C(import 훅)가 `compile()` 직전에 AST를 조작해 가장
 충실하게 흉내내지만, **이미 import·캐시된 모듈**에는 적용되지 않으므로 반드시
 대상 패키지 import 전에 `install()` 해야 한다. 또 잘려나간 심볼을 참조하면 Rust는
-컴파일 에러, ycfg는 런타임 `NameError`/`StrippedError`다.
+컴파일 에러, ycfg는 런타임 `NameError`/`StrippedError`다 — 이 간극은 실행 전에
+*모든* cfg 조합을 검사하는 `ycfg-lint`/flake8 플러그인/LSP로 메운다.

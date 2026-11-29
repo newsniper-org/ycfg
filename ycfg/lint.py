@@ -8,15 +8,20 @@ Rust는 cfg로 제거된 항목을 가드 없이 참조하면 컴파일 에러�
     지점의 cfg 조건의 OR)을 구한다.
   * 각 참조의 **사용 조건** use_cond = (그 참조를 감싸는 모든 cfg 게이트의 AND)
     을 구한다(`@cfg`, `if cfg`, `with cfg`, `case … if cfg`, 그리고 바깥 def/class의
-    `@cfg`까지 누적).
+    `@cfg`까지 누적). `if`/삼항/`and`·`or` 단락평가의 테스트식은 `cfg()`/`enabled()`
+    호출과 `not`/`and`/`or` 조합(런타임 조건이 섞여도)에서 술어를 뽑는다.
+  * 제어흐름: 같은 문장 리스트에서 앞 가지가 return/raise/continue/break로 끝나면
+    뒤 형제 문장의 사용 조건을 좁힌다(`if not cfg("unix"): return` 가드).
   * 어떤 cfg 조합에서 `use_cond ∧ ¬def_cond` 가 참이면(=참조는 살아있는데 정의는
     사라지는 설정이 존재) 경고한다. SAT는 관련 atom에 대한 전수 탐색으로 풀되,
     알려진 제약(target_* 등 단일값 키, 상호 배타 feature 그룹, unix/windows)을
     반영해 거짓양성을 줄인다.
 
-범위: 모듈 단위(intra-module). 3.14의 지연 애너테이션(PEP 649)을 고려해
-애너테이션 표현식은 검사하지 않는다. unconditional `import *`가 있으면 정밀도가
-떨어질 수 있다(미정의 이름이 star에서 올 수 있으므로).
+범위: cross-module. import는 실행하지 않고 디스크에서 해석한다 — `from m import x`,
+`from m import *`(리터럴 `__all__` 또는 공개 이름), 모듈 별칭의 속성 체인
+(`a.b.c`, 패키지 서브모듈·`from . import x` 재노출을 따라감). 3.14의 지연
+애너테이션(PEP 649)이라 애너테이션 표현식은 검사하지 않는다(접근 전엔 평가되지
+않음). `# noqa[: YCF00x]`는 lint_source/lint_file/check_paths/LSP에서 존중된다.
 """
 
 import ast
