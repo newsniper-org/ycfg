@@ -250,6 +250,36 @@ class TestHookStripping(unittest.TestCase):
         exec(self._strip_and_compile(src), ns)  # 빈 try 본문이 pass로 보정되어 컴파일됨
         self.assertEqual(ns["g"](), "done")
 
+    def test_try_finally_emptied_fixup(self):
+        # finally의 유일한 문장이 삭제되면 except도 finally도 없는 try가 된다 → 보정
+        src = textwrap.dedent("""
+            from ycfg import cfg
+            try:
+                X = 1
+            finally:
+                with cfg('all(unix, windows)'):
+                    Y = undefined_name
+        """)
+        ns = {}
+        exec(self._strip_and_compile(src), ns)
+        self.assertEqual(ns["X"], 1)
+        self.assertNotIn("Y", ns)
+
+    def test_irrefutable_arm_with_true_guard(self):
+        # `case _ if cfg(참)` 뒤에 다른 암이 있어도 guard 제거로 SyntaxError가 나면 안 됨
+        src = textwrap.dedent("""
+            from ycfg import cfg
+            def pick(v):
+                match v:
+                    case _ if cfg('any(unix, windows)'):
+                        return 'first'
+                    case _:
+                        return 'second'
+        """)
+        ns = {}
+        exec(self._strip_and_compile(src), ns)
+        self.assertEqual(ns["pick"](0), "first")
+
 
 class TestFeatureGroups(unittest.TestCase):
     """상호 배타적 feature 그룹(PyTorch cpu/cu126/... 스타일)."""

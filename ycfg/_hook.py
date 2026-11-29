@@ -148,7 +148,13 @@ class _Stripper(ast.NodeTransformer):
                 if pred is not None:
                     if not self.cfgs.eval(pred):
                         continue  # 암 삭제
-                    case.guard = None  # 참 → guard 제거(패턴만으로 매치)
+                    # 참 → guard 제거(패턴만으로 매치). 단 `case _`/`case x`처럼
+                    # 무조건 패턴이면 guard를 없앨 때 뒤 암이 "unreachable"
+                    # SyntaxError가 되므로 상수 True guard로 남긴다.
+                    case.guard = (
+                        ast.copy_location(ast.Constant(True), case.guard)
+                        if _irrefutable(case.pattern) else None
+                    )
             case.body = self._inline(case.body)
             kept.append(case)
         if not kept:
@@ -165,12 +171,27 @@ _NEEDS_BODY = (
 ) + ((ast.TryStar,) if hasattr(ast, "TryStar") else ())
 
 
+_TRY_TYPES = (ast.Try,) + ((ast.TryStar,) if hasattr(ast, "TryStar") else ())
+
+
+def _irrefutable(pattern) -> bool:
+    """`case _` / `case x` / `case (x as y)` / `case a | _` 같은 무조건 패턴인가."""
+    if isinstance(pattern, ast.MatchAs):
+        return pattern.pattern is None or _irrefutable(pattern.pattern)
+    if isinstance(pattern, ast.MatchOr):
+        return any(_irrefutable(p) for p in pattern.patterns)
+    return False
+
+
 def _fix_empty(tree):
     """스트리핑 후 비어버린 블록에 `ast.Pass`를 채워 컴파일 가능 상태를 보장."""
     for node in ast.walk(tree):
         if isinstance(node, _NEEDS_BODY) and isinstance(getattr(node, "body", None), list):
             if not node.body:
                 node.body = [ast.Pass()]
+        # `try: … finally: <전부 스트리핑>` → except도 finally도 없는 try는 불법.
+        if isinstance(node, _TRY_TYPES) and not node.handlers and not node.finalbody:
+            node.finalbody = [ast.Pass()]
     ast.fix_missing_locations(tree)
     return tree
 
