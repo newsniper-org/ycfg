@@ -368,9 +368,23 @@ def _comp_targets(node) -> set:
 class _DefCollector:
     def __init__(self):
         self.defs = defaultdict(list)
-        self.has_star = False
-        self.from_imports = []   # (module, level, [(name, asname)], cond, lineno, col)
+        self.stars = []          # (module, level, cond) — `from m import *`
+        self.all_names = None    # 리터럴 `__all__`(list[str]) 또는 None
+        self.from_imports = []   # (module, level, [(name, asname, alias)], cond, lineno, col)
         self.plain_imports = []  # (dotted, asname, cond, lineno, col)
+
+    def _record_all(self, s):
+        """`__all__ = [...]` / `__all__ += [...]` (문자열 리터럴만) 추적."""
+        value = s.value
+        if not isinstance(value, (ast.List, ast.Tuple)) or not all(
+            isinstance(e, ast.Constant) and isinstance(e.value, str) for e in value.elts
+        ):
+            return
+        names = [e.value for e in value.elts]
+        if isinstance(s, ast.AugAssign):
+            self.all_names = (self.all_names or []) + names
+        else:
+            self.all_names = names
 
     def run(self, module):
         self._suite(module.body, _TRUE)
@@ -396,6 +410,10 @@ class _DefCollector:
             for tgt in s.targets:
                 for n in _target_names(tgt):
                     self.defs[n].append(cond)
+                    if n == "__all__":
+                        self._record_all(s)
+        elif t is ast.AugAssign and isinstance(s.target, ast.Name) and s.target.id == "__all__":
+            self._record_all(s)
         elif t is ast.AnnAssign and s.value is not None and isinstance(s.target, ast.Name):
             self.defs[s.target.id].append(cond)
         elif t is ast.Import:
@@ -408,10 +426,10 @@ class _DefCollector:
             named = []
             for a in s.names:
                 if a.name == "*":
-                    self.has_star = True
+                    self.stars.append((s.module, s.level or 0, cond))
                 else:
                     self.defs[a.asname or a.name].append(cond)
-                    named.append((a.name, a.asname))
+                    named.append((a.name, a.asname, a))
             if named:
                 self.from_imports.append(
                     (s.module, s.level or 0, named, cond, s.lineno, s.col_offset)
@@ -547,6 +565,35 @@ def _resolve_submodule(current_file, package, level, name, roots) -> str | None:
     return None
 
 
+def _submodule_file(pkg_file: str, name: str) -> str | None:
+    """패키지(`…/__init__.py`)의 서브모듈 `name` 파일 경로."""
+    if os.path.basename(pkg_file) != "__init__.py":
+        return None
+    base = os.path.dirname(pkg_file)
+    for cand in (os.path.join(base, name + ".py"), os.path.join(base, name, "__init__.py")):
+        if os.path.isfile(cand):
+            return cand
+    return None
+
+
+@dataclass
+class _ModuleInfo:
+    """디스크에서 해석한 모듈 하나의 요약(실행 없이)."""
+    path: str
+    defs: dict            # 이름 → 정의 조건(무조건이면 _TRUE). star 병합 포함.
+    all_names: list | None
+    aliases: dict         # 로컬 이름 → (label, 모듈 파일) — `import x` / `from . import x`
+
+    def exported(self):
+        """`from <이 모듈> import *`가 들여오는 이름들."""
+        if self.all_names is not None:
+            return [n for n in self.all_names if n in self.defs]
+        return [n for n in self.defs if not n.startswith("_")]
+
+
+_EMPTY_INFO = _ModuleInfo("", {}, None, {})
+
+
 # ── 사용 조건 수집 + 검사 ───────────────────────────────────────────────────
 @dataclass
 class Finding:
@@ -559,6 +606,8 @@ class Finding:
     path: str
     kind: str = "use"  # "use" | "import" | "attr"
     source_module: str | None = None
+    end_lineno: int | None = None  # 진단 범위 끝(ast 기준: 1-기반 줄, UTF-8 바이트 열)
+    end_col: int | None = None
 
     @property
     def code(self) -> str:
@@ -588,10 +637,11 @@ class Finding:
 
 
 class _UseCollector:
-    def __init__(self, def_conds, path, module_aliases=None):
+    def __init__(self, def_conds, path, module_aliases=None, module_info=None):
         self.def_conds = def_conds
         self.candidates = set(def_conds)
-        self.module_aliases = module_aliases or {}  # local -> (label, def_conds)
+        self.module_aliases = module_aliases or {}  # local -> (label, 모듈 파일)
+        self.module_info = module_info or (lambda _p: _EMPTY_INFO)
         self.path = path
         self.findings = []
         self.scopes = []  # (kind, locals, globals)
@@ -744,18 +794,22 @@ class _UseCollector:
             return
 
         if t is ast.Attribute:
-            v = node.value
+            # 체인 `a.b.c.d`를 펼친다(chain[0] = a.b, …, chain[-1] = node).
+            chain, base = [], node
+            while isinstance(base, ast.Attribute):
+                chain.append(base)
+                base = base.value
+            chain.reverse()
             if (
-                isinstance(node.ctx, ast.Load)
-                and isinstance(v, ast.Name)
-                and isinstance(v.ctx, ast.Load)
-                and v.id in self.module_aliases
-                and not self._shadowed(v.id)
+                isinstance(base, ast.Name)
+                and isinstance(base.ctx, ast.Load)
+                and base.id in self.module_aliases
+                and not self._shadowed(base.id)
             ):
-                label, defs = self.module_aliases[v.id]
-                self._emit(cond, defs.get(node.attr), f"{v.id}.{node.attr}",
-                           node, kind="attr", source=label)
-            self._visit(node.value, cond)  # Name(B) 자체도 처리
+                self._check_chain(base, chain, cond)
+                self._visit(base, cond)  # Name(a) 자체도 처리
+            else:
+                self._visit(node.value, cond)
             return
 
         if t is ast.Name:
@@ -776,6 +830,30 @@ class _UseCollector:
                 return True  # 로컬이 가림 → 모듈 심볼 아님
         return False
 
+    def _check_chain(self, base, chain, cond):
+        """모듈 별칭에서 시작하는 속성 체인을 모듈 경계를 따라 단계별로 검사.
+
+        `app.sub.backend.posix_api` → app(패키지) → sub(서브모듈) → backend
+        (서브모듈) → posix_api(정의 조건 검사). 다음 단계는 대상 모듈 안의 모듈
+        별칭(`from . import x`)이나 패키지의 서브모듈 파일로 해석한다.
+        """
+        label, path = self.module_aliases[base.id]
+        dotted = base.id
+        for attr_node in chain:
+            info = self.module_info(path)
+            attr = attr_node.attr
+            dotted += "." + attr
+            dcond = info.defs.get(attr)
+            if isinstance(attr_node.ctx, ast.Load) and dcond is not None and dcond is not _TRUE:
+                self._emit(cond, dcond, dotted, attr_node, kind="attr", source=label)
+            if attr in info.aliases:
+                label, path = info.aliases[attr]
+                continue
+            nxt = _submodule_file(path, attr)
+            if nxt is None:
+                return
+            label, path = f"{label}.{attr}", nxt
+
     def _emit(self, use_cond, def_cond, name, node, *, kind, source=None):
         if def_cond is None:
             return
@@ -785,6 +863,7 @@ class _UseCollector:
                 name, node.lineno, node.col_offset, str(use_cond),
                 str(def_cond), _render_witness(wit), self.path,
                 kind=kind, source_module=source,
+                end_lineno=node.end_lineno, end_col=node.end_col_offset,
             ))
 
     def _check(self, node, cond):
@@ -796,41 +875,65 @@ class _UseCollector:
 
 # ── cross-module 오케스트레이션 ─────────────────────────────────────────────
 class _Analyzer:
-    """파일 간 import를 추적하며 린트. 모듈별 정의 조건을 캐시한다."""
+    """파일 간 import를 추적하며 린트. 모듈별 요약(_ModuleInfo)을 캐시한다."""
 
     def __init__(self, roots):
         self.roots = roots
-        self._cache = {}        # abspath -> full_def_conds
+        self._cache = {}        # abspath -> _ModuleInfo
         self._inprogress = set()
 
-    def _full_defs(self, path):
+    def _module_info(self, path):
         ap = os.path.abspath(path)
         if ap in self._cache:
             return self._cache[ap]
         if ap in self._inprogress:  # 순환 import 가드
-            return {}
+            return _EMPTY_INFO
         self._inprogress.add(ap)
         try:
             with open(ap, encoding="utf-8") as f:
                 tree = ast.parse(f.read(), ap)
-            full = _full_def_conditions(_DefCollector().run(tree))
-        except (OSError, SyntaxError):
-            full = {}
+        except (OSError, SyntaxError, ValueError):
+            info = _ModuleInfo(ap, {}, None, {})
+        else:
+            dc = _DefCollector()
+            raw = dc.run(tree)
+            self._merge_stars(dc, ap, raw)
+            info = _ModuleInfo(ap, _full_def_conditions(raw), dc.all_names,
+                               self._module_aliases(dc, ap))
         self._inprogress.discard(ap)
-        self._cache[ap] = full
-        return full
+        self._cache[ap] = info
+        return info
+
+    def _full_defs(self, path):  # 하위 호환
+        return self._module_info(path).defs
 
     def lint_tree(self, tree, path):
         dc = _DefCollector()
         raw = dc.run(tree)
+        self._merge_stars(dc, path, raw)
         aliases = self._module_aliases(dc, path)
-        findings = _UseCollector(_def_conditions(raw), path, aliases).run(tree)
+        findings = _UseCollector(_def_conditions(raw), path, aliases,
+                                 self._module_info).run(tree)
         findings.extend(self._import_findings(dc, path))
         findings.sort(key=lambda f: (f.lineno, f.col))
         return findings
 
+    def _merge_stars(self, dc, path, raw):
+        """`from m import *`가 들여오는 이름을 (import 조건 ∧ m의 정의 조건)으로 병합.
+
+        해석 불가(서드파티 등)한 star는 무시한다 — 그 경우 star에서 올 수 있는
+        이름의 정밀도는 여전히 떨어진다.
+        """
+        for module, level, cond in dc.stars:
+            target = _resolve(path, module, level, self.roots)
+            if target is None:
+                continue
+            info = self._module_info(target)
+            for name in info.exported():
+                raw[name].append(_and(cond, info.defs[name]))
+
     def _module_aliases(self, dc, path):
-        """`import B` / `from . import B` 로 들어온 모듈 별칭 → (label, def_conds)."""
+        """`import B` / `from . import B` 로 들어온 모듈 별칭 → (label, 모듈 파일)."""
         aliases = {}
         for dotted, asname, _cond, _ln, _col in dc.plain_imports:
             if asname:
@@ -839,13 +942,13 @@ class _Analyzer:
                 local = modref = dotted.split(".")[0]
             f = _resolve(path, modref, 0, self.roots)
             if f:
-                aliases[local] = (modref, self._full_defs(f))
+                aliases[local] = (modref, f)
         for module, level, names, _cond, _ln, _col in dc.from_imports:
-            for name, asname in names:
+            for name, asname, _alias in names:
                 subf = _resolve_submodule(path, module, level, name, self.roots)
                 if subf:
                     label = ("." * level) + (module + "." if module else "") + name
-                    aliases[asname or name] = (label, self._full_defs(subf))
+                    aliases[asname or name] = (label, subf)
         return aliases
 
     def _import_findings(self, dc, path):
@@ -854,17 +957,19 @@ class _Analyzer:
             target = _resolve(path, module, level, self.roots)
             if target is None:
                 continue
-            tgt = self._full_defs(target)
+            tgt = self._module_info(target).defs
             label = ("." * level) + (module or "")
-            for name, asname in names:
+            for name, asname, alias in names:
                 dcond = tgt.get(name)
                 if dcond is None:  # 대상에 없음(서브모듈/불명) → 스킵
                     continue
                 kind, wit = _find_witness(cond, dcond)
                 if kind == "witness":
                     out.append(Finding(
-                        asname or name, lineno, col, str(cond), str(dcond),
-                        _render_witness(wit), path, kind="import", source_module=label,
+                        asname or name, alias.lineno, alias.col_offset, str(cond),
+                        str(dcond), _render_witness(wit), path, kind="import",
+                        source_module=label, end_lineno=alias.end_lineno,
+                        end_col=alias.end_col_offset,
                     ))
         return out
 

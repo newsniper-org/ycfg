@@ -663,6 +663,117 @@ class TestCrossModule(unittest.TestCase):
         findings = ycfg.lint.lint_file(os.path.join(d, "app", "ac.py"))
         self.assertEqual([(f.name, f.kind) for f in findings], [("be.posix_api", "attr")])
 
+    def test_import_finding_points_at_alias(self):
+        d = self._pkg({
+            "backend.py": self.BACKEND,
+            "consumer.py": "from .backend import always_here, posix_api\n",
+        })
+        (f,) = ycfg.lint.lint_file(os.path.join(d, "app", "consumer.py"))
+        self.assertEqual((f.lineno, f.col), (1, 34))  # 'posix_api' 자리(문장 시작 아님)
+        self.assertEqual(f.end_col, 43)
+
+    def test_deep_attribute_chain(self):
+        d = self._pkg({
+            "backend.py": self.BACKEND,
+            "deep.py": """
+                import app.backend
+                def use(): return app.backend.posix_api()
+                def ok(): return app.backend.always_here()
+            """,
+        })
+        findings = ycfg.lint.lint_file(os.path.join(d, "app", "deep.py"))
+        self.assertEqual([(f.name, f.code) for f in findings],
+                         [("app.backend.posix_api", "YCF002")])
+
+    def test_chain_through_package_reexport(self):
+        # 패키지 __init__의 `from . import backend` 별칭을 따라간다.
+        d = self._pkg({
+            "backend.py": self.BACKEND,
+            "__init__.py": "from . import backend\n",
+            "re.py": """
+                import app
+                def use(): return app.backend.posix_api()
+            """,
+        })
+        findings = ycfg.lint.lint_file(os.path.join(d, "app", "re.py"))
+        self.assertEqual([f.name for f in findings], ["app.backend.posix_api"])
+
+    def test_chain_guarded_ok(self):
+        d = self._pkg({
+            "backend.py": self.BACKEND,
+            "deep.py": """
+                from ycfg import cfg
+                import app.backend
+                def use():
+                    if not cfg('unix'):
+                        return None
+                    return app.backend.posix_api()
+            """,
+        })
+        self.assertEqual(ycfg.lint.lint_file(os.path.join(d, "app", "deep.py")), [])
+
+
+class TestStarImport(unittest.TestCase):
+    """`from m import *`: 대상 모듈을 해석해 들여오는 이름의 정의 조건을 병합."""
+
+    _pkg = TestCrossModule._pkg
+    BACKEND = TestCrossModule.BACKEND
+
+    def test_star_imported_conditional_flagged(self):
+        d = self._pkg({
+            "backend.py": self.BACKEND,
+            "s.py": """
+                from .backend import *
+                def use(): return posix_api()
+                def ok(): return always_here()
+            """,
+        })
+        findings = ycfg.lint.lint_file(os.path.join(d, "app", "s.py"))
+        self.assertEqual([(f.name, f.code) for f in findings], [("posix_api", "YCF001")])
+
+    def test_star_import_condition_is_conjoined(self):
+        d = self._pkg({
+            "backend.py": self.BACKEND,
+            "s.py": """
+                from ycfg import cfg
+                if cfg('unix'):
+                    from .backend import *
+                def use():
+                    if cfg('unix'):
+                        return posix_api()
+            """,
+        })
+        self.assertEqual(ycfg.lint.lint_file(os.path.join(d, "app", "s.py")), [])
+
+    def test_star_unconditional_def_removes_false_positive(self):
+        # 로컬은 @cfg지만 star가 무조건 제공 → 항상 정의됨(전엔 거짓양성).
+        d = self._pkg({
+            "backend.py": "def helper(): ...\n",
+            "s.py": """
+                from ycfg import cfg
+                @cfg('unix')
+                def helper(): ...
+                from .backend import *
+                def use(): return helper()
+            """,
+        })
+        self.assertEqual(ycfg.lint.lint_file(os.path.join(d, "app", "s.py")), [])
+
+    def test_star_respects_all(self):
+        d = self._pkg({
+            "backend.py": "from ycfg import cfg\n__all__ = ['always_here']\n"
+                          "@cfg('unix')\ndef posix_api(): ...\ndef always_here(): ...\n",
+            "s.py": """
+                from ycfg import cfg
+                @cfg('unix')
+                def posix_api(): ...
+                from .backend import *
+                def use(): return posix_api()   # __all__에 없으므로 star로 안 들어옴
+            """,
+        })
+        findings = ycfg.lint.lint_file(os.path.join(d, "app", "s.py"))
+        self.assertEqual([f.name for f in findings], ["posix_api"])
+
 
 class TestFlake8Plugin(unittest.TestCase):
     """flake8 플러그인은 flake8 없이도 단위 테스트 가능(클래스만 사용)."""
